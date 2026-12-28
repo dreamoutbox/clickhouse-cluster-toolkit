@@ -1,0 +1,23 @@
+---
+- name: Check whether generated/docker-compose.nodes.yml exists
+  ansible.builtin.stat:
+    path: "{{ clickhouse_project_dir }}/generated/docker-compose.nodes.yml"
+  register: ch_nodes_compose_stat
+
+- name: Build base docker compose command arguments
+  ansible.builtin.set_fact:
+    ch_has_nodes_compose: "{{ ch_nodes_compose_stat.stat.exists | bool }}"
+    ch_compose_base_argv: >-
+      {{
+        [
+          'docker', 'compose',
+          '--project-directory', clickhouse_project_dir,
+          '-p', eff_compose_project_name,
+          '-f', clickhouse_project_dir ~ '/docker-compose.yml'
+        ]
+        + (
+          ['-f', clickhouse_project_dir ~ '/generated/docker-compose.nodes.yml']
+          if ch_nodes_compose_stat.stat.exists
+          else []
+        )
+      }}

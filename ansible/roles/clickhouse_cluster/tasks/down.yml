@@ -1,20 +1,14 @@
 ---
-- name: Check whether generated/docker-compose.nodes.yml exists
-  ansible.builtin.stat:
-    path: "{{ clickhouse_project_dir }}/generated/docker-compose.nodes.yml"
-  register: ch_down_nodes_compose_stat
+- name: Build base docker compose command arguments
+  ansible.builtin.include_role:
+    name: clickhouse_common
+    tasks_from: compose_base_argv.yml
 
 - name: Build docker compose down command arguments
   ansible.builtin.set_fact:
     ch_compose_down_argv: >-
       {{
-        [
-          'docker', 'compose',
-          '--project-directory', clickhouse_project_dir,
-          '-p', eff_compose_project_name,
-          '-f', 'docker-compose.yml'
-        ]
-        + (['-f', 'generated/docker-compose.nodes.yml'] if ch_down_nodes_compose_stat.stat.exists else [])
+        ch_compose_base_argv
         + ['down', '--remove-orphans']
         + (['-v'] if (remove_volumes | default(false) | bool) else [])
       }}

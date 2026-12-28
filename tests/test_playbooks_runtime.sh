@@ -65,7 +65,14 @@ if [[ "${1:-}" == "compose" ]]; then
   shift
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --project-directory|-p|-f)
+      --project-directory|-p)
+        shift 2
+        ;;
+      -f)
+        if [[ -z "${2:-}" || ! -f "${2:-}" ]]; then
+          echo "compose file \"${2:-}\" is invalid: open ${2:-}: no such file or directory" >&2
+          exit 1
+        fi
         shift 2
         ;;
       version)
@@ -73,7 +80,11 @@ if [[ "${1:-}" == "compose" ]]; then
         exit 0
         ;;
       ps)
-        echo "clickhouse-node-1 running"
+        if [[ " $* " == *" --services "* ]]; then
+          echo "clickhouse-node-1"
+        else
+          echo "clickhouse-node-1 running"
+        fi
         exit 0
         ;;
       up|down)
@@ -204,7 +215,7 @@ export FAKE_BACKUP_NAME="rt-e2e-snap"
 
 pass_count=0
 
-echo "=== [1/4] Running ansible/playbooks/test.yml end-to-end with fake docker ==="
+echo "=== [1/6] Running ansible/playbooks/test.yml end-to-end with fake docker ==="
 rm -f "${STATE_FILE}" "${DB_DROPPED_FILE}" "${DOCKER_CALLS_LOG}"
 ansible-playbook -i "${PROJECT_ROOT}/ansible/inventory/local/hosts.yml" \
   "${PROJECT_ROOT}/ansible/playbooks/test.yml" \
@@ -218,7 +229,7 @@ fi
 pass_count=$((pass_count + 1))
 echo "OK: test.yml runtime execution passed"
 
-echo "=== [2/4] Running ansible/playbooks/test_e2e.yml end-to-end with fake docker ==="
+echo "=== [2/6] Running ansible/playbooks/test_e2e.yml end-to-end with fake docker ==="
 rm -f "${STATE_FILE}" "${DB_DROPPED_FILE}" "${DOCKER_CALLS_LOG}"
 printf '3\n' > "${TEST_PROJECT}/generated/.node-count"
 ansible-playbook -i "${PROJECT_ROOT}/ansible/inventory/local/hosts.yml" \
@@ -239,7 +250,43 @@ fi
 pass_count=$((pass_count + 1))
 echo "OK: test_e2e.yml runtime execution passed"
 
-echo "=== [3/4] Testing load_target_env.yml inline # comments ==="
+echo "=== [3/6] Testing ansible/playbooks/sql.yml resolve mode with strict -f validation ==="
+SQL_RESOLVE_OUT="${TEST_TMP}/sql_resolve.json"
+ansible-playbook -i "${PROJECT_ROOT}/ansible/inventory/local/hosts.yml" \
+  "${PROJECT_ROOT}/ansible/playbooks/sql.yml" \
+  -e "clickhouse_project_dir=${TEST_PROJECT}" \
+  -e "clickhouse_sql_mode=resolve" \
+  -e "result_output_file=${SQL_RESOLVE_OUT}" >/dev/null
+
+python3 -B - "${SQL_RESOLVE_OUT}" "${TEST_PROJECT}" <<'PY'
+import json
+import sys
+
+desc_path, expected_project_dir = sys.argv[1], sys.argv[2]
+with open(desc_path, "r", encoding="utf-8") as fh:
+    desc = json.load(fh)
+if desc.get("project_dir") != expected_project_dir:
+    raise SystemExit(
+        f"FAIL [sql.yml resolve]: expected project_dir={expected_project_dir!r}, got {desc.get('project_dir')!r}"
+    )
+if desc.get("has_nodes_compose") is not True:
+    raise SystemExit(
+        f"FAIL [sql.yml resolve]: expected has_nodes_compose=True, got {desc.get('has_nodes_compose')!r}"
+    )
+PY
+pass_count=$((pass_count + 1))
+echo "OK: sql.yml resolve mode passed"
+
+echo "=== [4/6] Testing ansible/playbooks/compose_down.yml with strict -f validation ==="
+ansible-playbook -i "${PROJECT_ROOT}/ansible/inventory/local/hosts.yml" \
+  "${PROJECT_ROOT}/ansible/playbooks/compose_down.yml" \
+  -e "clickhouse_project_dir=${TEST_PROJECT}" \
+  -e "remove_volumes=false" \
+  -e "reset_generated=false" >/dev/null
+pass_count=$((pass_count + 1))
+echo "OK: compose_down.yml runtime execution passed"
+
+echo "=== [5/6] Testing load_target_env.yml inline # comments ==="
 ENV_TEST_PROJECT="${TEST_TMP}/env_project"
 mkdir -p "${ENV_TEST_PROJECT}"
 cat <<'EOF' > "${ENV_TEST_PROJECT}/.env"
@@ -282,7 +329,7 @@ ansible-playbook -i "${PROJECT_ROOT}/ansible/inventory/local/hosts.yml" \
 pass_count=$((pass_count + 1))
 echo "OK: load_target_env.yml inline comment parsing passed"
 
-echo "=== [4/4] Testing delegate_to: localhost under vps inventory + read-only HOME ==="
+echo "=== [6/6] Testing delegate_to: localhost under vps inventory + read-only HOME ==="
 VPS_INV_COPY="${TEST_TMP}/vps_inv"
 VPS_STATUS_OUT="${TEST_TMP}/vps_status.txt"
 cp -R "${PROJECT_ROOT}/ansible/inventory/vps" "${VPS_INV_COPY}"

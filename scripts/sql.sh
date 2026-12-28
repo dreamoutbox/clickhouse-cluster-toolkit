@@ -171,10 +171,10 @@ compose_cmd+=(
   docker compose
   --project-directory "${desc_project_dir}"
   -p "${desc_compose_project_name}"
-  -f docker-compose.yml
+  -f "${desc_project_dir}/docker-compose.yml"
 )
 if [[ "${has_nodes_compose}" == "true" ]]; then
-  compose_cmd+=(-f generated/docker-compose.nodes.yml)
+  compose_cmd+=(-f "${desc_project_dir}/generated/docker-compose.nodes.yml")
 fi
 compose_cmd+=(exec)
 if [[ ! -t 0 ]]; then

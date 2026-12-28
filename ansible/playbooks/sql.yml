@@ -51,11 +51,6 @@
           - eff_sql_database is match('^[a-zA-Z_][a-zA-Z0-9_]*$')
         fail_msg: "Error: --db must be a valid SQL identifier, got '{{ eff_sql_database }}'."
 
-    - name: Check whether generated/docker-compose.nodes.yml exists
-      ansible.builtin.stat:
-        path: "{{ clickhouse_project_dir }}/generated/docker-compose.nodes.yml"
-      register: ch_sql_nodes_compose_stat
-
     - name: Execute one-off SQL query on target node
       when: clickhouse_sql_mode == 'query'
       block:
@@ -108,19 +103,14 @@
               - result_output_file | string | length > 0
             fail_msg: "result_output_file is required when clickhouse_sql_mode == 'resolve'."
 
+        - name: Build base docker compose command arguments
+          ansible.builtin.include_role:
+            name: clickhouse_common
+            tasks_from: compose_base_argv.yml
+
         - name: Verify target ClickHouse node container is running
           ansible.builtin.command:
-            argv: >-
-              {{
-                [
-                  'docker', 'compose',
-                  '--project-directory', clickhouse_project_dir,
-                  '-p', eff_compose_project_name,
-                  '-f', 'docker-compose.yml'
-                ]
-                + (['-f', 'generated/docker-compose.nodes.yml'] if ch_sql_nodes_compose_stat.stat.exists else [])
-                + ['ps', '--status', 'running', '--services']
-              }}
+            argv: "{{ ch_compose_base_argv + ['ps', '--status', 'running', '--services'] }}"
           environment: "{{ clickhouse_compose_env }}"
           become: "{{ clickhouse_docker_become | bool }}"
           changed_when: false
@@ -163,7 +153,7 @@
               compose_project_name: "{{ eff_compose_project_name }}"
               clickhouse_user: "{{ eff_clickhouse_user }}"
               clickhouse_password: "{{ eff_clickhouse_password }}"
-              has_nodes_compose: "{{ ch_sql_nodes_compose_stat.stat.exists | bool }}"
+              has_nodes_compose: "{{ ch_has_nodes_compose | bool }}"
               docker_become: "{{ clickhouse_docker_become | bool }}"
               clickhouse_db: "{{ eff_sql_database }}"
           no_log: true

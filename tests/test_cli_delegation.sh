@@ -466,6 +466,14 @@ if ! grep -q "exec -T clickhouse-node-1 clickhouse-client" "${DOCKER_LOG}"; then
   echo "FAIL [sql local piped]: expected docker compose exec -T clickhouse-node-1 clickhouse-client, got: $(cat "${DOCKER_LOG}")" >&2
   exit 1
 fi
+if ! grep -qF -- "-f ${PROJECT_ROOT}/docker-compose.yml" "${DOCKER_LOG}"; then
+  echo "FAIL [sql local piped]: expected -f ${PROJECT_ROOT}/docker-compose.yml, got: $(cat "${DOCKER_LOG}")" >&2
+  exit 1
+fi
+if ! grep -qF -- "-f ${PROJECT_ROOT}/generated/docker-compose.nodes.yml" "${DOCKER_LOG}"; then
+  echo "FAIL [sql local piped]: expected -f ${PROJECT_ROOT}/generated/docker-compose.nodes.yml, got: $(cat "${DOCKER_LOG}")" >&2
+  exit 1
+fi
 pass_count=$((pass_count + 1))
 unset MOCK_SQL_DESCRIPTOR_FILE MOCK_DRAIN_STDIN
 
@@ -499,7 +507,7 @@ for expected_part in \
   "-i /tmp/mock_id_ed25519" \
   "-o StrictHostKeyChecking=no" \
   "deploy@203.0.113.55" \
-  "sudo docker compose --project-directory /opt/ch -p prod_ch -f docker-compose.yml -f generated/docker-compose.nodes.yml exec -T clickhouse-node-2 clickhouse-client --user admin --database analytics --multiline --password secret --format TabSeparated"; do
+  "sudo docker compose --project-directory /opt/ch -p prod_ch -f /opt/ch/docker-compose.yml -f /opt/ch/generated/docker-compose.nodes.yml exec -T clickhouse-node-2 clickhouse-client --user admin --database analytics --multiline --password secret --format TabSeparated"; do
   if [[ "${ssh_cmd_line}" != *"${expected_part}"* ]]; then
     echo "FAIL [sql remote SSH]: expected '${expected_part}' in ssh command: ${ssh_cmd_line}" >&2
     exit 1
