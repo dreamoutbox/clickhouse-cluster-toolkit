@@ -1,0 +1,50 @@
+---
+- name: Check whether generated/docker-compose.nodes.yml exists
+  ansible.builtin.stat:
+    path: "{{ clickhouse_project_dir }}/generated/docker-compose.nodes.yml"
+  register: ch_down_nodes_compose_stat
+
+- name: Build docker compose down command arguments
+  ansible.builtin.set_fact:
+    ch_compose_down_argv: >-
+      {{
+        [
+          'docker', 'compose',
+          '--project-directory', clickhouse_project_dir,
+          '-p', eff_compose_project_name,
+          '-f', 'docker-compose.yml'
+        ]
+        + (['-f', 'generated/docker-compose.nodes.yml'] if ch_down_nodes_compose_stat.stat.exists else [])
+        + ['down', '--remove-orphans']
+        + (['-v'] if (remove_volumes | default(false) | bool) else [])
+      }}
+
+- name: Stop and remove ClickHouse cluster containers
+  block:
+    - name: Run docker compose down
+      ansible.builtin.command:
+        argv: "{{ ch_compose_down_argv }}"
+      environment: "{{ clickhouse_compose_env }}"
+      become: "{{ clickhouse_docker_become | bool }}"
+      no_log: "{{ (eff_clickhouse_password | default('') | length > 0) }}"
+      register: ch_compose_down_result
+      changed_when: true
+  rescue:
+    - name: Fail with redacted docker compose down error
+      ansible.builtin.fail:
+        msg: "{{ _redacted_msg }}"
+      vars:
+        _nl: "\n"
+        _raw_msg: >-
+          {{
+            (ansible_failed_result.msg | default('docker compose down failed'))
+            ~ ((_nl ~ 'stderr: ' ~ ansible_failed_result.stderr) if (ansible_failed_result.stderr | default('') | length > 0) else '')
+            ~ ((_nl ~ 'stdout: ' ~ ansible_failed_result.stdout) if (ansible_failed_result.stdout | default('') | length > 0) else '')
+          }}
+        _redacted_msg: "{{ _raw_msg | replace(eff_clickhouse_password, '***REDACTED***') if ((eff_clickhouse_password | default('')) | length > 0) else _raw_msg }}"
+
+- name: Remove generated topology directory when --reset is requested
+  ansible.builtin.file:
+    path: "{{ clickhouse_project_dir }}/generated"
+    state: absent
+  when: reset_generated | default(false) | bool

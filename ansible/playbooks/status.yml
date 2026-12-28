@@ -1,0 +1,23 @@
+---
+- name: Display ClickHouse cluster status, system.clusters, and Keeper root
+  hosts: clickhouse_hosts
+  gather_facts: false
+  tasks:
+    - name: Load target environment configuration
+      ansible.builtin.include_role:
+        name: clickhouse_common
+
+    - name: Verify Docker Compose v2 and Python 3 prerequisites
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: check_prereqs.yml
+
+    - name: Resolve current persisted or default node count
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: resolve_node_count.yml
+
+    - name: Collect and emit cluster status
+      ansible.builtin.include_role:
+        name: clickhouse_cluster
+        tasks_from: status.yml

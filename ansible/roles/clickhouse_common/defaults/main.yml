@@ -1,0 +1,26 @@
+---
+compose_project_name: clickhouse-cluster
+clickhouse_image: "clickhouse/clickhouse-server:24.8"
+clickhouse_keeper_image: "clickhouse/clickhouse-keeper:24.8"
+clickhouse_cluster_name: ch_cluster
+clickhouse_default_node_count: 3
+clickhouse_http_port_base: 8123
+clickhouse_native_port_base: 9000
+clickhouse_db: default
+clickhouse_user: default
+clickhouse_password: ""
+clickhouse_cluster_secret: ch_cluster_local_secret
+rustfs_image: "rustfs/rustfs:latest"
+rustfs_api_port: 9100
+rustfs_console_port: 9101
+rustfs_access_key: rustfsadmin
+rustfs_secret_key: rustfsadmin
+rustfs_bucket: clickhouse-backups
+backup_s3_prefix: backups
+backup_s3_region: us-east-1
+
+clickhouse_sync_project: false
+clickhouse_docker_become: false
+clickhouse_seed_env_if_missing: false
+clickhouse_public_host: localhost
+caller_env: {}

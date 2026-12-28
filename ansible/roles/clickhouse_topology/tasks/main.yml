@@ -1,0 +1,77 @@
+---
+- name: Validate topology_node_count is a positive integer
+  ansible.builtin.assert:
+    that:
+      - topology_node_count is defined
+      - (topology_node_count | string) is match('^[1-9][0-9]*$')
+    fail_msg: "topology_node_count must be a positive integer (>= 1), got '{{ topology_node_count | default('') }}'."
+
+- name: Ensure generated config directory exists
+  ansible.builtin.file:
+    path: "{{ clickhouse_project_dir }}/generated/config"
+    state: directory
+    mode: "0755"
+
+- name: Render master cluster.xml
+  ansible.builtin.template:
+    src: cluster.xml.j2
+    dest: "{{ clickhouse_project_dir }}/generated/config/cluster.xml"
+    mode: "0644"
+
+- name: Ensure per-node config directories exist
+  ansible.builtin.file:
+    path: "{{ clickhouse_project_dir }}/generated/config/node-{{ item }}"
+    state: directory
+    mode: "0755"
+  loop: "{{ range(1, (topology_node_count | int) + 1) | list }}"
+
+- name: Check whether target config/server/common.xml exists
+  ansible.builtin.stat:
+    path: "{{ clickhouse_project_dir }}/config/server/common.xml"
+  register: ch_target_common_xml_stat
+
+- name: Copy common.xml from target project directory to per-node config directories
+  ansible.builtin.copy:
+    src: "{{ clickhouse_project_dir }}/config/server/common.xml"
+    dest: "{{ clickhouse_project_dir }}/generated/config/node-{{ item }}/common.xml"
+    remote_src: true
+    mode: "0644"
+  loop: "{{ range(1, (topology_node_count | int) + 1) | list }}"
+  when: ch_target_common_xml_stat.stat.exists
+
+- name: Copy common.xml from controller repository when missing on target
+  ansible.builtin.copy:
+    src: "{{ role_path | dirname | dirname | dirname }}/config/server/common.xml"
+    dest: "{{ clickhouse_project_dir }}/generated/config/node-{{ item }}/common.xml"
+    mode: "0644"
+  loop: "{{ range(1, (topology_node_count | int) + 1) | list }}"
+  when: not ch_target_common_xml_stat.stat.exists
+
+- name: Copy cluster.xml to per-node config directories
+  ansible.builtin.copy:
+    src: "{{ clickhouse_project_dir }}/generated/config/cluster.xml"
+    dest: "{{ clickhouse_project_dir }}/generated/config/node-{{ item }}/cluster.xml"
+    remote_src: true
+    mode: "0644"
+  loop: "{{ range(1, (topology_node_count | int) + 1) | list }}"
+
+- name: Render per-node node.xml files
+  ansible.builtin.template:
+    src: node.xml.j2
+    dest: "{{ clickhouse_project_dir }}/generated/config/node-{{ item }}/node.xml"
+    mode: "0644"
+  loop: "{{ range(1, (topology_node_count | int) + 1) | list }}"
+
+- name: Render generated/docker-compose.nodes.yml
+  ansible.builtin.template:
+    src: docker-compose.nodes.yml.j2
+    dest: "{{ clickhouse_project_dir }}/generated/docker-compose.nodes.yml"
+    mode: "0644"
+
+- name: Persist active node count to generated/.node-count
+  ansible.builtin.copy:
+    content: "{{ (topology_node_count | int | string) ~ _nl }}"
+    dest: "{{ clickhouse_project_dir }}/generated/.node-count"
+    mode: "0644"
+  vars:
+    _nl: "\n"

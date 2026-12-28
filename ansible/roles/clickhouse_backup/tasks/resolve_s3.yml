@@ -1,0 +1,203 @@
+---
+- name: Resolve raw S3 endpoint, prefix, and URL style
+  ansible.builtin.set_fact:
+    ch_s3_raw_external_endpoint: >-
+      {{
+        cli_s3_endpoint
+        if (cli_s3_endpoint is defined and (cli_s3_endpoint | string | length > 0))
+        else (
+          caller_env['S3_ENDPOINT']
+          if ('S3_ENDPOINT' in (caller_env | default({})) and (caller_env['S3_ENDPOINT'] | string | length > 0))
+          else ''
+        )
+      }}
+    ch_s3_raw_prefix: >-
+      {{
+        cli_s3_prefix
+        if (cli_s3_prefix is defined and (cli_s3_prefix | string | length > 0))
+        else (
+          caller_env['S3_PREFIX']
+          if ('S3_PREFIX' in (caller_env | default({})) and (caller_env['S3_PREFIX'] | string | length > 0))
+          else (
+            caller_env['BACKUP_S3_PREFIX']
+            if ('BACKUP_S3_PREFIX' in (caller_env | default({})) and (caller_env['BACKUP_S3_PREFIX'] | string | length > 0))
+            else eff_backup_s3_prefix
+          )
+        )
+      }}
+    s3_url_style: >-
+      {{
+        cli_s3_url_style
+        if (cli_s3_url_style is defined and (cli_s3_url_style | string | length > 0))
+        else (
+          caller_env['S3_URL_STYLE']
+          if ('S3_URL_STYLE' in (caller_env | default({})) and (caller_env['S3_URL_STYLE'] | string | length > 0))
+          else 'path'
+        )
+      }}
+
+- name: Validate S3 URL style
+  ansible.builtin.assert:
+    that:
+      - s3_url_style in ['path', 'virtual']
+    fail_msg: "Error: --url-style must be 'path' or 'virtual', got '{{ s3_url_style }}'."
+
+- name: Normalize S3 prefix
+  ansible.builtin.set_fact:
+    s3_prefix: "{{ ch_s3_raw_prefix | regex_replace('^/+', '') | regex_replace('/+$', '') }}"
+
+- name: Resolve local RustFS S3 settings
+  ansible.builtin.set_fact:
+    s3_is_local_rustfs: true
+    s3_host_endpoint: "http://127.0.0.1:{{ eff_rustfs_api_port }}"
+    s3_clickhouse_endpoint: "http://rustfs:9000"
+    s3_bucket: >-
+      {{
+        cli_s3_bucket
+        if (cli_s3_bucket is defined and (cli_s3_bucket | string | length > 0))
+        else (
+          caller_env['S3_BUCKET']
+          if ('S3_BUCKET' in (caller_env | default({})) and (caller_env['S3_BUCKET'] | string | length > 0))
+          else eff_rustfs_bucket
+        )
+      }}
+    s3_access_key: >-
+      {{
+        cli_s3_access_key
+        if (cli_s3_access_key is defined and (cli_s3_access_key | string | length > 0))
+        else (
+          caller_env['S3_ACCESS_KEY']
+          if ('S3_ACCESS_KEY' in (caller_env | default({})) and (caller_env['S3_ACCESS_KEY'] | string | length > 0))
+          else eff_rustfs_access_key
+        )
+      }}
+    s3_secret_key: >-
+      {{
+        cli_s3_secret_key
+        if (cli_s3_secret_key is defined and (cli_s3_secret_key | string | length > 0))
+        else (
+          caller_env['S3_SECRET_KEY']
+          if ('S3_SECRET_KEY' in (caller_env | default({})) and (caller_env['S3_SECRET_KEY'] | string | length > 0))
+          else eff_rustfs_secret_key
+        )
+      }}
+    s3_region: >-
+      {{
+        cli_s3_region
+        if (cli_s3_region is defined and (cli_s3_region | string | length > 0))
+        else (
+          caller_env['S3_REGION']
+          if ('S3_REGION' in (caller_env | default({})) and (caller_env['S3_REGION'] | string | length > 0))
+          else eff_backup_s3_region
+        )
+      }}
+  no_log: true
+  when: ch_s3_raw_external_endpoint | length == 0
+
+- name: Validate and resolve external S3 settings
+  when: ch_s3_raw_external_endpoint | length > 0
+  block:
+    - name: Normalize external S3 endpoint
+      ansible.builtin.set_fact:
+        ch_s3_clean_endpoint: "{{ ch_s3_raw_external_endpoint | regex_replace('/+$', '') }}"
+
+    - name: Validate external S3 endpoint scheme
+      ansible.builtin.assert:
+        that:
+          - ch_s3_clean_endpoint is match('^https?://')
+        fail_msg: "Error: --endpoint must start with http:// or https://, got '{{ ch_s3_raw_external_endpoint }}'."
+
+    - name: Resolve external S3 target parameters
+      ansible.builtin.set_fact:
+        s3_is_local_rustfs: false
+        s3_host_endpoint: "{{ ch_s3_clean_endpoint }}"
+        s3_clickhouse_endpoint: "{{ ch_s3_clean_endpoint }}"
+        s3_bucket: >-
+          {{
+            cli_s3_bucket
+            if (cli_s3_bucket is defined and (cli_s3_bucket | string | length > 0))
+            else (
+              caller_env['S3_BUCKET']
+              if ('S3_BUCKET' in (caller_env | default({})) and (caller_env['S3_BUCKET'] | string | length > 0))
+              else ''
+            )
+          }}
+        s3_access_key: >-
+          {{
+            cli_s3_access_key
+            if (cli_s3_access_key is defined and (cli_s3_access_key | string | length > 0))
+            else (
+              caller_env['S3_ACCESS_KEY']
+              if ('S3_ACCESS_KEY' in (caller_env | default({})) and (caller_env['S3_ACCESS_KEY'] | string | length > 0))
+              else (
+                caller_env['AWS_ACCESS_KEY_ID']
+                if ('AWS_ACCESS_KEY_ID' in (caller_env | default({})) and (caller_env['AWS_ACCESS_KEY_ID'] | string | length > 0))
+                else ''
+              )
+            )
+          }}
+        s3_secret_key: >-
+          {{
+            cli_s3_secret_key
+            if (cli_s3_secret_key is defined and (cli_s3_secret_key | string | length > 0))
+            else (
+              caller_env['S3_SECRET_KEY']
+              if ('S3_SECRET_KEY' in (caller_env | default({})) and (caller_env['S3_SECRET_KEY'] | string | length > 0))
+              else (
+                caller_env['AWS_SECRET_ACCESS_KEY']
+                if ('AWS_SECRET_ACCESS_KEY' in (caller_env | default({})) and (caller_env['AWS_SECRET_ACCESS_KEY'] | string | length > 0))
+                else ''
+              )
+            )
+          }}
+        s3_region: >-
+          {{
+            cli_s3_region
+            if (cli_s3_region is defined and (cli_s3_region | string | length > 0))
+            else (
+              caller_env['S3_REGION']
+              if ('S3_REGION' in (caller_env | default({})) and (caller_env['S3_REGION'] | string | length > 0))
+              else (
+                caller_env['AWS_REGION']
+                if ('AWS_REGION' in (caller_env | default({})) and (caller_env['AWS_REGION'] | string | length > 0))
+                else (
+                  caller_env['AWS_DEFAULT_REGION']
+                  if ('AWS_DEFAULT_REGION' in (caller_env | default({})) and (caller_env['AWS_DEFAULT_REGION'] | string | length > 0))
+                  else eff_backup_s3_region
+                )
+              )
+            )
+          }}
+      no_log: true
+
+    - name: Validate external S3 bucket is configured
+      ansible.builtin.assert:
+        that:
+          - s3_bucket | length > 0
+        fail_msg: "Error: External S3 requires --bucket (or S3_BUCKET)."
+
+    - name: Validate external S3 credentials are configured
+      ansible.builtin.assert:
+        that:
+          - s3_access_key | length > 0
+          - s3_secret_key | length > 0
+        fail_msg: "Error: External S3 requires --access-key and --secret-key (or S3_ACCESS_KEY/S3_SECRET_KEY or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY)."
+      no_log: true
+
+- name: Build S3 backup URL for named backup
+  ansible.builtin.set_fact:
+    s3_backup_url: >-
+      {{
+        (
+          (s3_clickhouse_endpoint.split('://', 1)[0]) ~ '://' ~ s3_bucket ~ '.' ~ (s3_clickhouse_endpoint.split('://', 1)[1]) ~ '/' ~ _key_path
+        )
+        if (s3_url_style == 'virtual')
+        else (
+          s3_clickhouse_endpoint ~ '/' ~ s3_bucket ~ '/' ~ _key_path
+        )
+      }}
+  vars:
+    _key_path: "{{ ((s3_prefix ~ '/') if (s3_prefix | length > 0) else '') ~ backup_name }}"
+  when:
+    - backup_name is defined
+    - backup_name | string | length > 0

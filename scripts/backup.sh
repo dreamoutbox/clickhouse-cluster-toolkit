@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Saves, lists, and loads ClickHouse cluster backups using S3-compatible storage.
+# Saves, lists, and loads ClickHouse cluster backups using S3-compatible storage via Ansible.
 # Defaults to the local compose RustFS service when --endpoint (and S3_ENDPOINT) are not set,
 # and supports uploading/downloading backups against any external S3-compatible endpoint.
 #
@@ -9,44 +9,34 @@
 #   ./scripts/backup.sh load <backup_name> [options]
 #
 # Examples:
-#   # Save all user databases to local RustFS (auto-generated UTC name)
 #   ./scripts/backup.sh save
-#
-#   # Save a specific database with a custom backup name to local RustFS
 #   ./scripts/backup.sh save --name pre-migration --db demo
-#
-#   # List backups in local RustFS
 #   ./scripts/backup.sh list
-#
-#   # Load (restore) a database backup from local RustFS, replacing existing data
 #   ./scripts/backup.sh load pre-migration --db demo --drop-existing
-#
-#   # Save/list/load against an external S3 source
-#   ./scripts/backup.sh save --name prod-snap --db demo \
-#     --endpoint https://s3.ap-southeast-1.amazonaws.com \
-#     --bucket my-ch-backups --region ap-southeast-1 \
-#     --access-key AKIA... --secret-key ... --url-style virtual
-#
-#   ./scripts/backup.sh list \
-#     --endpoint https://s3.ap-southeast-1.amazonaws.com \
-#     --bucket my-ch-backups --region ap-southeast-1 \
-#     --access-key AKIA... --secret-key ... --url-style virtual
-#
-#   ./scripts/backup.sh load prod-snap --db demo --drop-existing \
-#     --endpoint https://s3.ap-southeast-1.amazonaws.com \
-#     --bucket my-ch-backups --region ap-southeast-1 \
-#     --access-key AKIA... --secret-key ... --url-style virtual
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+# shellcheck source=./shared/capture_env_overrides.sh
+source "${PROJECT_ROOT}/scripts/shared/capture_env_overrides.sh"
 # shellcheck source=./shared/load_env.sh
 source "${PROJECT_ROOT}/scripts/shared/load_env.sh"
 # shellcheck source=./shared/resolve_s3_config.sh
 source "${PROJECT_ROOT}/scripts/shared/resolve_s3_config.sh"
+# shellcheck source=./shared/validate_backup_name.sh
+source "${PROJECT_ROOT}/scripts/shared/validate_backup_name.sh"
+# shellcheck source=./shared/validate_sql_identifier.sh
+source "${PROJECT_ROOT}/scripts/shared/validate_sql_identifier.sh"
+# shellcheck source=./shared/validate_table_ref.sh
+source "${PROJECT_ROOT}/scripts/shared/validate_table_ref.sh"
+# shellcheck source=./shared/run_playbook.sh
+source "${PROJECT_ROOT}/scripts/shared/run_playbook.sh"
+# shellcheck source=./shared/run_playbook_captured.sh
+source "${PROJECT_ROOT}/scripts/shared/run_playbook_captured.sh"
 
+capture_env_overrides
 load_env "${PROJECT_ROOT}"
 
 print_usage() {
@@ -103,7 +93,11 @@ opt_url_style=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --name)
-      backup_name="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      backup_name="$2"
       shift 2
       ;;
     --all)
@@ -121,8 +115,12 @@ while [[ $# -gt 0 ]]; do
         echo "Error: Specify only one of --all, --db, or --table." >&2
         exit 1
       fi
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
       scope_type="db"
-      scope_target="${2:-}"
+      scope_target="$2"
       scope_explicit="true"
       shift 2
       ;;
@@ -131,13 +129,21 @@ while [[ $# -gt 0 ]]; do
         echo "Error: Specify only one of --all, --db, or --table." >&2
         exit 1
       fi
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
       scope_type="table"
-      scope_target="${2:-}"
+      scope_target="$2"
       scope_explicit="true"
       shift 2
       ;;
     --as-db)
-      as_db="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      as_db="$2"
       shift 2
       ;;
     --allow-non-empty)
@@ -149,31 +155,59 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --endpoint)
-      opt_endpoint="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      opt_endpoint="$2"
       shift 2
       ;;
     --bucket)
-      opt_bucket="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      opt_bucket="$2"
       shift 2
       ;;
     --prefix)
-      opt_prefix="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      opt_prefix="$2"
       shift 2
       ;;
     --region)
-      opt_region="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      opt_region="$2"
       shift 2
       ;;
     --access-key)
-      opt_access_key="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      opt_access_key="$2"
       shift 2
       ;;
     --secret-key)
-      opt_secret_key="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      opt_secret_key="$2"
       shift 2
       ;;
     --url-style)
-      opt_url_style="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      opt_url_style="$2"
       shift 2
       ;;
     -h|--help)
@@ -198,6 +232,17 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+case "${command_name}" in
+  save|list|load)
+    ;;
+  *)
+    echo "Error: Unknown command '${command_name}'. Expected 'save', 'list', or 'load'." >&2
+    print_usage >&2
+    exit 1
+    ;;
+esac
+
+# Validate S3 CLI/env configuration early while letting Ansible resolve target .env defaults.
 resolve_s3_config \
   "${opt_endpoint}" \
   "${opt_bucket}" \
@@ -212,30 +257,91 @@ case "${command_name}" in
     if [[ -z "${backup_name}" ]]; then
       backup_name="$(date -u +%Y%m%dT%H%M%SZ)"
     fi
-    "${PROJECT_ROOT}/scripts/subs/backup/save_backup.sh" \
-      "${backup_name}" \
-      "${scope_type}" \
-      "${scope_target}"
+    validate_backup_name "${backup_name}"
+    if [[ "${scope_type}" == "db" ]]; then
+      validate_sql_identifier "${scope_target}" "--db"
+    elif [[ "${scope_type}" == "table" ]]; then
+      validate_table_ref "${scope_target}"
+    fi
     ;;
   list)
-    "${PROJECT_ROOT}/scripts/subs/backup/list_backups.sh"
     ;;
   load)
     if [[ -z "${backup_name}" ]]; then
       echo "Error: 'load' requires a backup name (positional or --name)." >&2
       exit 1
     fi
-    "${PROJECT_ROOT}/scripts/subs/backup/load_backup.sh" \
-      "${backup_name}" \
-      "${scope_type}" \
-      "${scope_target}" \
-      "${as_db}" \
-      "${allow_non_empty}" \
-      "${drop_existing}"
-    ;;
-  *)
-    echo "Error: Unknown command '${command_name}'. Expected 'save', 'list', or 'load'." >&2
-    print_usage >&2
-    exit 1
+    validate_backup_name "${backup_name}"
+    if [[ -n "${as_db}" && "${scope_type}" != "db" ]]; then
+      echo "Error: --as-db can only be used together with --db." >&2
+      exit 1
+    fi
+    case "${scope_type}" in
+      all)
+        if [[ "${drop_existing}" == "true" ]]; then
+          echo "Error: --drop-existing requires --db or --table (not allowed with --all)." >&2
+          exit 1
+        fi
+        ;;
+      db)
+        validate_sql_identifier "${scope_target}" "--db"
+        if [[ -n "${as_db}" ]]; then
+          validate_sql_identifier "${as_db}" "--as-db"
+        fi
+        ;;
+      table)
+        validate_table_ref "${scope_target}"
+        ;;
+    esac
     ;;
 esac
+
+base_tmp="${TMPDIR:-/tmp}"
+base_tmp="${base_tmp%/}"
+vars_file="$(mktemp "${base_tmp}/ch-vars.XXXXXX")"
+trap 'rm -f "${vars_file:-}"' EXIT
+
+json_args=(
+  --output "${vars_file}"
+  --var "backup_action=${command_name}"
+  --var "backup_name=${backup_name}"
+  --var "backup_scope=${scope_type}"
+  --var "backup_target=${scope_target}"
+  --var "backup_as_db=${as_db}"
+  --bool-var "backup_allow_non_empty=${allow_non_empty}"
+  --bool-var "backup_drop_existing=${drop_existing}"
+)
+
+if [[ -n "${opt_endpoint}" ]]; then
+  json_args+=(--var "cli_s3_endpoint=${opt_endpoint}")
+fi
+if [[ -n "${opt_bucket}" ]]; then
+  json_args+=(--var "cli_s3_bucket=${opt_bucket}")
+fi
+if [[ -n "${opt_prefix}" ]]; then
+  json_args+=(--var "cli_s3_prefix=${opt_prefix}")
+fi
+if [[ -n "${opt_region}" ]]; then
+  json_args+=(--var "cli_s3_region=${opt_region}")
+fi
+if [[ -n "${opt_access_key}" ]]; then
+  json_args+=(--var "cli_s3_access_key=${opt_access_key}")
+fi
+if [[ -n "${opt_secret_key}" ]]; then
+  json_args+=(--var "cli_s3_secret_key=${opt_secret_key}")
+fi
+if [[ -n "${opt_url_style}" ]]; then
+  json_args+=(--var "cli_s3_url_style=${opt_url_style}")
+fi
+
+for kv in ${CAPTURED_ENV_OVERRIDES[@]+"${CAPTURED_ENV_OVERRIDES[@]}"}; do
+  json_args+=(--env-override "${kv}")
+done
+
+python3 -B "${PROJECT_ROOT}/scripts/shared/write_vars_json.py" "${json_args[@]}"
+
+if [[ "${command_name}" == "list" ]]; then
+  run_playbook_captured "${PROJECT_ROOT}" "ansible/playbooks/backup.yml" -e "@${vars_file}"
+else
+  run_playbook "${PROJECT_ROOT}" "ansible/playbooks/backup.yml" -e "@${vars_file}"
+fi

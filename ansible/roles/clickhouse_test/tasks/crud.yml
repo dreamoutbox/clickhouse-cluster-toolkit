@@ -1,0 +1,179 @@
+---
+- name: Set effective CRUD test parameters
+  ansible.builtin.set_fact:
+    ch_crud_db: "{{ test_db | default('ch_cluster_crud_test') }}"
+    ch_crud_table: "{{ test_table | default('items') }}"
+    ch_crud_node_count: "{{ (test_node_count | default(eff_current_node_count)) | int }}"
+    ch_crud_keep: "{{ test_keep | default(false) | bool }}"
+
+- name: Validate CRUD test parameters
+  ansible.builtin.assert:
+    that:
+      - ch_crud_db is match('^[a-zA-Z_][a-zA-Z0-9_]*$')
+      - ch_crud_table is match('^[a-zA-Z_][a-zA-Z0-9_]*$')
+      - eff_cluster_name is match('^[a-zA-Z_][a-zA-Z0-9_]*$')
+      - ch_crud_node_count >= 1
+    fail_msg: "Invalid CRUD test parameters: db='{{ ch_crud_db }}', table='{{ ch_crud_table }}', nodes='{{ ch_crud_node_count }}'."
+
+- name: Run CRUD replication test suite with guaranteed cleanup
+  block:
+    - name: Verify system.clusters replica count
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: run_node_query.yml
+      vars:
+        query_node_index: 1
+        query_sql: "SELECT count() FROM system.clusters WHERE cluster = '{{ eff_cluster_name }}'"
+        query_format: ""
+        query_database: ""
+        query_extra_args: []
+        query_multiline: false
+        query_no_log: false
+
+    - name: Assert system.clusters lists expected replica count
+      ansible.builtin.assert:
+        that:
+          - (ch_node_query_result.stdout | trim) == (ch_crud_node_count | string)
+        fail_msg: >-
+          FAIL: system.clusters lists {{ ch_crud_node_count }} replica(s)
+          Expected: {{ ch_crud_node_count }}
+          Actual: {{ ch_node_query_result.stdout | trim }}
+
+    - name: Drop any leftover test database before setup
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: run_node_query.yml
+      vars:
+        query_node_index: 1
+        query_sql: "DROP DATABASE IF EXISTS {{ ch_crud_db }} ON CLUSTER {{ eff_cluster_name }} SYNC"
+        query_format: ""
+        query_database: ""
+        query_extra_args: []
+        query_multiline: false
+        query_no_log: false
+
+    - name: Create isolated test database ON CLUSTER
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: run_node_query.yml
+      vars:
+        query_node_index: 1
+        query_sql: "CREATE DATABASE {{ ch_crud_db }} ON CLUSTER {{ eff_cluster_name }}"
+        query_format: ""
+        query_database: ""
+        query_extra_args: []
+        query_multiline: false
+        query_no_log: false
+
+    - name: Create ReplicatedMergeTree test table ON CLUSTER
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: run_node_query.yml
+      vars:
+        query_node_index: 1
+        query_sql: "CREATE TABLE {{ ch_crud_db }}.{{ ch_crud_table }} ON CLUSTER {{ eff_cluster_name }} (id UInt64, name String, quantity UInt32) ENGINE = ReplicatedMergeTree ORDER BY id"
+        query_format: ""
+        query_database: ""
+        query_extra_args: []
+        query_multiline: false
+        query_no_log: false
+
+    - name: Insert row 1 on clickhouse-node-1
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: run_node_query.yml
+      vars:
+        query_node_index: 1
+        query_sql: "INSERT INTO {{ ch_crud_db }}.{{ ch_crud_table }} (id, name, quantity) VALUES (1, 'alpha', 10)"
+        query_format: ""
+        query_database: ""
+        query_extra_args: []
+        query_multiline: false
+        query_no_log: false
+
+    - name: Insert row 2 on second writer node
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: run_node_query.yml
+      vars:
+        query_node_index: "{{ 2 if ch_crud_node_count >= 2 else 1 }}"
+        query_sql: "INSERT INTO {{ ch_crud_db }}.{{ ch_crud_table }} (id, name, quantity) VALUES (2, 'beta', 20)"
+        query_format: ""
+        query_database: ""
+        query_extra_args: []
+        query_multiline: false
+        query_no_log: false
+
+    - name: Verify CREATE/READ rows on every node
+      ansible.builtin.include_tasks: verify_node_rows.yml
+      vars:
+        verify_db: "{{ ch_crud_db }}"
+        verify_table: "{{ ch_crud_table }}"
+        verify_expected_rows: "1\talpha\t10\n2\tbeta\t20"
+        verify_label: "CREATE/READ verified on clickhouse-node-{{ verify_node_idx }}"
+      loop: "{{ range(1, ch_crud_node_count + 1) | list }}"
+      loop_control:
+        loop_var: verify_node_idx
+
+    - name: Execute UPDATE mutation with mutations_sync = 2
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: run_node_query.yml
+      vars:
+        query_node_index: "{{ 2 if ch_crud_node_count >= 2 else 1 }}"
+        query_sql: "ALTER TABLE {{ ch_crud_db }}.{{ ch_crud_table }} UPDATE name = 'alpha-updated', quantity = 99 WHERE id = 1 SETTINGS mutations_sync = 2"
+        query_format: ""
+        query_database: ""
+        query_extra_args: []
+        query_multiline: false
+        query_no_log: false
+
+    - name: Verify UPDATE rows on every node
+      ansible.builtin.include_tasks: verify_node_rows.yml
+      vars:
+        verify_db: "{{ ch_crud_db }}"
+        verify_table: "{{ ch_crud_table }}"
+        verify_expected_rows: "1\talpha-updated\t99\n2\tbeta\t20"
+        verify_label: "UPDATE verified on clickhouse-node-{{ verify_node_idx }}"
+      loop: "{{ range(1, ch_crud_node_count + 1) | list }}"
+      loop_control:
+        loop_var: verify_node_idx
+
+    - name: Execute DELETE mutation with mutations_sync = 2
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: run_node_query.yml
+      vars:
+        query_node_index: 1
+        query_sql: "ALTER TABLE {{ ch_crud_db }}.{{ ch_crud_table }} DELETE WHERE id = 2 SETTINGS mutations_sync = 2"
+        query_format: ""
+        query_database: ""
+        query_extra_args: []
+        query_multiline: false
+        query_no_log: false
+
+    - name: Verify DELETE rows on every node
+      ansible.builtin.include_tasks: verify_node_rows.yml
+      vars:
+        verify_db: "{{ ch_crud_db }}"
+        verify_table: "{{ ch_crud_table }}"
+        verify_expected_rows: "1\talpha-updated\t99"
+        verify_label: "DELETE verified on clickhouse-node-{{ verify_node_idx }}"
+      loop: "{{ range(1, ch_crud_node_count + 1) | list }}"
+      loop_control:
+        loop_var: verify_node_idx
+  always:
+    - name: Drop temporary CRUD test database unless --keep is specified
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: run_node_query.yml
+      vars:
+        query_node_index: 1
+        query_sql: "DROP DATABASE IF EXISTS {{ ch_crud_db }} ON CLUSTER {{ eff_cluster_name }} SYNC"
+        query_format: ""
+        query_database: ""
+        query_extra_args: []
+        query_multiline: false
+        query_no_log: false
+      ignore_errors: true
+      when: not ch_crud_keep

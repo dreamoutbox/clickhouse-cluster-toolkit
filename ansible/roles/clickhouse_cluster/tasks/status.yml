@@ -1,0 +1,96 @@
+---
+- name: Check whether generated/docker-compose.nodes.yml exists
+  ansible.builtin.stat:
+    path: "{{ clickhouse_project_dir }}/generated/docker-compose.nodes.yml"
+  register: ch_status_nodes_compose_stat
+
+- name: Collect docker compose container status
+  ansible.builtin.command:
+    argv: >-
+      {{
+        [
+          'docker', 'compose',
+          '--project-directory', clickhouse_project_dir,
+          '-p', eff_compose_project_name,
+          '-f', 'docker-compose.yml'
+        ]
+        + (['-f', 'generated/docker-compose.nodes.yml'] if ch_status_nodes_compose_stat.stat.exists else [])
+        + ['ps']
+      }}
+  environment: "{{ clickhouse_compose_env }}"
+  become: "{{ clickhouse_docker_become | bool }}"
+  changed_when: false
+  register: ch_status_ps_result
+
+- name: Validate cluster_name before status query
+  ansible.builtin.assert:
+    that:
+      - eff_cluster_name is match('^[a-zA-Z_][a-zA-Z0-9_]*$')
+    fail_msg: "Invalid CLUSTER_NAME '{{ eff_cluster_name }}'."
+
+- name: Query system.clusters topology
+  ansible.builtin.include_role:
+    name: clickhouse_common
+    tasks_from: run_node_query.yml
+  vars:
+    query_node_index: 1
+    query_sql: "SELECT cluster, shard_num, replica_num, host_name, port, is_local FROM system.clusters WHERE cluster = '{{ eff_cluster_name }}' ORDER BY shard_num, replica_num"
+    query_format: "PrettyCompact"
+    query_database: ""
+    query_extra_args: []
+    query_multiline: false
+    query_no_log: false
+
+- name: Save system.clusters output
+  ansible.builtin.set_fact:
+    ch_status_clusters_stdout: "{{ ch_node_query_result.stdout | default('') }}"
+
+- name: Query ClickHouse Keeper root
+  ansible.builtin.include_role:
+    name: clickhouse_common
+    tasks_from: run_node_query.yml
+  vars:
+    query_node_index: 1
+    query_sql: "SELECT name, path FROM system.zookeeper WHERE path = '/' ORDER BY name"
+    query_format: "PrettyCompact"
+    query_database: ""
+    query_extra_args: []
+    query_multiline: false
+    query_no_log: false
+
+- name: Save ClickHouse Keeper output
+  ansible.builtin.set_fact:
+    ch_status_keeper_stdout: "{{ ch_node_query_result.stdout | default('') }}"
+
+- name: Format cluster status output
+  ansible.builtin.set_fact:
+    ch_status_output: |-
+      Cluster: {{ eff_cluster_name }} | Configured replicas: {{ eff_current_node_count }}
+
+      === Containers ===
+      {{ ch_status_ps_result.stdout }}
+
+      === system.clusters ({{ eff_cluster_name }}) ===
+      {{ ch_status_clusters_stdout }}
+
+      === ClickHouse Keeper root ===
+      {{ ch_status_keeper_stdout }}
+
+- name: Write status output to result_output_file on controller
+  ansible.builtin.copy:
+    content: "{{ ch_status_output ~ _nl }}"
+    dest: "{{ result_output_file }}"
+    mode: "0600"
+  vars:
+    _nl: "\n"
+    ansible_remote_tmp: "{{ lookup('env', 'ANSIBLE_LOCAL_TEMP') | default('/tmp/clickhouse-ansible-' ~ (lookup('env', 'USER') | default('user', true)) ~ '/tmp', true) }}"
+  delegate_to: localhost
+  become: false
+  when:
+    - result_output_file is defined
+    - result_output_file | string | length > 0
+
+- name: Display status output when result_output_file is not set
+  ansible.builtin.debug:
+    var: ch_status_output.splitlines()
+  when: result_output_file is not defined or (result_output_file | string | length == 0)

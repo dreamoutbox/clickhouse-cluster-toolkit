@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Scales down the ClickHouse cluster by removing highest-numbered replica node(s).
-# Reloads cluster.xml on remaining nodes first, then stops removed containers.
+# Scales down the ClickHouse cluster by removing highest-numbered replica node(s)
+# via the Ansible scale_down playbook.
 #
 # Usage:
 #   ./scripts/scale-down.sh [remove_count] [--purge-volumes]
@@ -17,22 +17,17 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+# shellcheck source=./shared/capture_env_overrides.sh
+source "${PROJECT_ROOT}/scripts/shared/capture_env_overrides.sh"
 # shellcheck source=./shared/load_env.sh
 source "${PROJECT_ROOT}/scripts/shared/load_env.sh"
-# shellcheck source=./shared/run_compose.sh
-source "${PROJECT_ROOT}/scripts/shared/run_compose.sh"
-# shellcheck source=./shared/get_node_count.sh
-source "${PROJECT_ROOT}/scripts/shared/get_node_count.sh"
 # shellcheck source=./shared/validate_positive_int.sh
 source "${PROJECT_ROOT}/scripts/shared/validate_positive_int.sh"
-# shellcheck source=./shared/log_info.sh
-source "${PROJECT_ROOT}/scripts/shared/log_info.sh"
+# shellcheck source=./shared/run_playbook.sh
+source "${PROJECT_ROOT}/scripts/shared/run_playbook.sh"
 
+capture_env_overrides
 load_env "${PROJECT_ROOT}"
-
-readonly MIN_NODE_COUNT="1"
-current_count="$(get_node_count "${PROJECT_ROOT}")"
-validate_positive_int "${current_count}" "current node count"
 
 target_count=""
 remove_count=""
@@ -69,33 +64,24 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "${target_count}" ]]; then
+base_tmp="${TMPDIR:-/tmp}"
+base_tmp="${base_tmp%/}"
+vars_file="$(mktemp "${base_tmp}/ch-vars.XXXXXX")"
+trap 'rm -f "${vars_file:-}"' EXIT
+
+json_args=(
+  --output "${vars_file}"
+  --bool-var "purge_volumes=${purge_volumes}"
+)
+if [[ -n "${target_count}" ]]; then
+  json_args+=(--int-var "cli_target_node_count=${target_count}")
+else
   remove_count="${remove_count:-1}"
-  target_count=$((current_count - remove_count))
+  json_args+=(--int-var "cli_remove_count=${remove_count}")
 fi
+for kv in ${CAPTURED_ENV_OVERRIDES[@]+"${CAPTURED_ENV_OVERRIDES[@]}"}; do
+  json_args+=(--env-override "${kv}")
+done
 
-if ((target_count < MIN_NODE_COUNT)); then
-  echo "Error: Cannot scale below ${MIN_NODE_COUNT} node (requested ${target_count} from ${current_count})." >&2
-  exit 1
-fi
-
-if ((target_count >= current_count)); then
-  echo "Error: Target node count (${target_count}) must be less than current count (${current_count}). Use scale-out.sh to add nodes." >&2
-  exit 1
-fi
-
-log_info "Scaling down cluster '${CLUSTER_NAME}': ${current_count} -> ${target_count} node(s)..."
-"${PROJECT_ROOT}/scripts/subs/generate/sync_topology_files.sh" "${target_count}"
-
-# Reload remaining nodes first so they stop routing cluster queries to removed replicas.
-"${PROJECT_ROOT}/scripts/subs/cluster/reload_nodes_config.sh" "${target_count}"
-
-run_compose "${PROJECT_ROOT}" up -d --remove-orphans
-"${PROJECT_ROOT}/scripts/subs/generate/cleanup_stale_node_configs.sh" "${target_count}"
-
-if [[ "${purge_volumes}" == "true" ]]; then
-  "${PROJECT_ROOT}/scripts/subs/cluster/purge_node_volumes.sh" "$((target_count + 1))" "${current_count}"
-fi
-
-log_info "Scale-down complete (${target_count} active replica(s))."
-log_info "Note: If permanently retiring ReplicatedMergeTree replicas, clean Keeper metadata with: SYSTEM DROP REPLICA '<replica_name>' FROM DATABASE <db>;"
+python3 -B "${PROJECT_ROOT}/scripts/shared/write_vars_json.py" "${json_args[@]}"
+run_playbook "${PROJECT_ROOT}" "ansible/playbooks/scale_down.yml" -e "@${vars_file}"

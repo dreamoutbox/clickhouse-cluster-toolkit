@@ -1,26 +1,46 @@
-# ClickHouse Cluster (Docker Compose)
+# ClickHouse Cluster Toolkit
 
-Self-contained Docker Compose setup for a local ClickHouse cluster with dynamic scale-out and scale-down.
+Self-contained ClickHouse cluster toolkit powered by Docker Compose and Ansible playbooks, supporting dynamic scale-out, scale-down, S3 backups, and both **local dev** and **remote VPS** targets.
 
 ## Architecture
 
+- **Ansible Orchestration**: All operational scripts under `scripts/*.sh` delegate to `ansible/playbooks/*.yml` (using only `ansible.builtin` modules), targeting either local Docker (`TARGET_ENV=local`, default) or a remote VPS (`TARGET_ENV=vps`).
 - **Coordination**: 3-node standalone ClickHouse Keeper ensemble (`clickhouse-keeper-1..3`, Raft quorum on port `9234`, client TCP on port `9181`). Decoupled from ClickHouse Server nodes so scaling server replicas never disturbs Keeper quorum.
 - **ClickHouse Server**: 1 shard x N replicas (default `3`: `clickhouse-node-1..3`), configured with `internal_replication=true`, shared `<secret>`, macros (`{cluster}`, `{shard}`, `{replica}`), and default `ReplicatedMergeTree` paths.
 - **Object Storage (Backups)**: Built-in **RustFS** S3-compatible service (`rustfs`, API on host port `9100`, Console on `9101`) with automatic bucket provisioning (`clickhouse-backups`). `./scripts/backup.sh` defaults to this RustFS instance and also supports external S3 endpoints.
-- **Dynamic Scaling**: Scripts regenerate `./generated/docker-compose.nodes.yml` and per-node `./generated/config/node-<i>/` directories, apply changes via Docker Compose, and live-reload cluster configuration (`SYSTEM RELOAD CONFIG`) without restarting existing nodes.
+- **Dynamic Scaling**: Playbooks regenerate `./generated/docker-compose.nodes.yml` and per-node `./generated/config/node-<i>/` directories, apply changes via Docker Compose, and live-reload cluster configuration (`SYSTEM RELOAD CONFIG`) without restarting existing nodes.
 
 ## Prerequisites
 
-- Docker Engine with Docker Compose v2 (`docker compose`)
+- Ansible (`ansible-playbook`, `ansible-core` 2.15+; no external Galaxy collections required)
+- Docker Engine with Docker Compose v2 (`docker compose`) on the target host
 - Bash 4+
-- Python 3 (stdlib only, used for S3 SigV4 bucket/list operations)
+- Python 3 (stdlib only, used for JSON extra-vars and S3 SigV4 bucket/list operations)
 
 ## Directory Layout
 
 ```text
-clickhouse-cluster/
+clickhouse-cluster-toolkit/
 ├── .env.example                 # Environment template
-├── docker-compose.yml           # Static 3-node ClickHouse Keeper ensemble + network
+├── ansible.cfg                  # Default local inventory & role path config
+├── docker-compose.yml           # Static 3-node ClickHouse Keeper ensemble + RustFS + network
+├── ansible/
+│   ├── inventory/
+│   │   ├── local/               # Default localhost inventory & group_vars
+│   │   └── vps/                 # Remote VPS SSH inventory & group_vars
+│   ├── playbooks/
+│   │   ├── bootstrap_vps.yml    # Install Docker/Compose & sync project files to VPS
+│   │   ├── compose_up.yml       # Start cluster, generate topology, ensure RustFS bucket
+│   │   ├── compose_down.yml     # Stop cluster (-v, --reset)
+│   │   ├── scale_out.yml        # Add replica node(s) live
+│   │   ├── scale_down.yml       # Remove replica node(s) live & optionally purge volumes
+│   │   ├── status.yml           # Inspect containers, system.clusters, and Keeper
+│   │   ├── sql.yml              # One-off query or interactive/piped connection resolver
+│   │   ├── backup.yml           # Save, list, and load S3 backups
+│   │   ├── test.yml             # CRUD + replication verification across all nodes
+│   │   └── test_e2e.yml         # Full 6-stage lifecycle verification
+│   └── roles/                   # clickhouse_common, clickhouse_topology, clickhouse_cluster,
+│                                # clickhouse_backup, clickhouse_test, vps_host
 ├── config/
 │   ├── keeper/                  # Static Raft configs for keeper-1..3
 │   └── server/common.xml        # Shared server config (Keeper endpoints, DDL, defaults)
@@ -36,15 +56,14 @@ clickhouse-cluster/
     ├── test.sh                  # End-to-end CRUD + replication verification across all nodes
     ├── test-e2e.sh              # Full lifecycle test: CRUD -> scale-up -> scale-down -> backup -> list -> restore
     ├── container/               # Mounted container healthcheck scripts
-    ├── shared/                  # Reusable helper functions (one function per file)
-    └── subs/                    # Sub-stage scripts for generation and cluster ops
+    ├── shared/                  # Reusable helper functions & Ansible wrappers
+    └── subs/                    # Sub-stage scripts & Python S3 SigV4 helpers
 ```
 
 ## Quick Start
 
 1. (Optional) Customize settings:
    ```bash
-   cd clickhouse-cluster
    cp .env.example .env
    ```
 
@@ -297,12 +316,49 @@ INSERT INTO default.logs (level, message) VALUES ('INFO', 'replicated across all
 | `BACKUP_S3_PREFIX` | `backups` | Default key prefix inside the backup bucket |
 | `BACKUP_S3_REGION` | `us-east-1` | Default S3 signing region |
 
+## Remote VPS Deployment (`TARGET_ENV=vps`)
+
+Every script in `scripts/*.sh` supports switching between local dev and a remote VPS without changing CLI flags:
+
+- `TARGET_ENV=local|vps` (default: `local`): selects `ansible/inventory/local/hosts.yml` or `ansible/inventory/vps/hosts.yml`.
+- `ANSIBLE_INVENTORY=<path>`: overrides `TARGET_ENV` with a custom inventory file.
+- VPS connection env vars read by `ansible/inventory/vps/`:
+  - `VPS_HOST`: VPS IP or hostname (default in inventory: `203.0.113.10`)
+  - `VPS_USER`: SSH login user (default: `ubuntu`)
+  - `VPS_SSH_PORT`: SSH port (default: `22`)
+  - `VPS_SSH_KEY`: path to SSH private key (optional)
+  - `VPS_PROJECT_DIR`: remote project directory (default: `/opt/clickhouse-cluster`)
+  - `VPS_DOCKER_BECOME`: set `true` if remote `docker compose` requires `sudo` (default: `false`)
+
+1. Bootstrap Docker Engine, Compose v2, Python 3, and project files on a fresh VPS:
+   ```bash
+   VPS_HOST=203.0.113.10 VPS_USER=ubuntu VPS_SSH_KEY=~/.ssh/id_ed25519 \
+     ansible-playbook -i ansible/inventory/vps/hosts.yml ansible/playbooks/bootstrap_vps.yml
+   ```
+
+2. Run any cluster operation against the VPS using the same script interface:
+   ```bash
+   export TARGET_ENV=vps
+   export VPS_HOST=203.0.113.10
+   export VPS_USER=ubuntu
+   export VPS_SSH_KEY=~/.ssh/id_ed25519
+
+   ./scripts/compose-up.sh --nodes 3
+   ./scripts/status.sh
+   ./scripts/scale-out.sh --to 5
+   ./scripts/sql.sh -q "SELECT count() FROM system.clusters WHERE cluster = 'ch_cluster'"
+   ./scripts/test.sh
+   ./scripts/compose-down.sh -v --reset
+   ```
+
+Explicitly exported shell variables override the target host's `.env`, while local `.env` values are never pushed to override an existing VPS `.env`.
+
 ## Moving to a Standalone Repository
 
-This directory has no external dependencies on the parent repository. To move it to its own repo:
+This directory has no external dependencies on a parent repository. To copy it to its own directory:
 
 ```bash
-cp -r ./clickhouse-cluster /path/to/new-clickhouse-cluster
-cd /path/to/new-clickhouse-cluster
+cp -r . ../new-clickhouse-cluster
+cd ../new-clickhouse-cluster
 git init
 ```

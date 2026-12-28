@@ -1,0 +1,351 @@
+---
+- name: Check target .env file
+  ansible.builtin.stat:
+    path: "{{ clickhouse_project_dir }}/.env"
+  register: ch_target_env_stat
+
+- name: Read target .env file when present
+  ansible.builtin.slurp:
+    src: "{{ clickhouse_project_dir }}/.env"
+  register: ch_target_env_slurp
+  when: ch_target_env_stat.stat.exists
+
+- name: Initialize parsed target .env map
+  ansible.builtin.set_fact:
+    ch_target_env_map: {}
+
+- name: Parse target .env entries
+  ansible.builtin.set_fact:
+    ch_target_env_map: "{{ ch_target_env_map | combine({ _env_key: _env_val }) }}"
+  vars:
+    _trimmed: "{{ item | trim }}"
+    _unexported: "{{ (_trimmed | regex_replace('^export[ \t]+', '')) | trim }}"
+    _env_key: "{{ _unexported.split('=', 1)[0] | trim }}"
+    _raw_val: "{{ _unexported.split('=', 1)[1] | trim }}"
+    _dq_match: >-
+      {{ _raw_val is match('^"[^"]*"([ \t]*(#.*)?)?$') }}
+    _sq_match: >-
+      {{ _raw_val is match("^'[^']*'([ \t]*(#.*)?)?$") }}
+    _env_val: >-
+      {{
+        (_raw_val[1:].split('"', 1)[0])
+        if _dq_match
+        else (
+          (_raw_val[1:].split("'", 1)[0])
+          if _sq_match
+          else ((_raw_val | regex_replace('(^|[ \t]+)#.*$', '')) | trim)
+        )
+      }}
+  loop: "{{ (ch_target_env_slurp.content | b64decode).splitlines() if ch_target_env_stat.stat.exists else [] }}"
+  loop_control:
+    label: "{{ (item.split('=', 1)[0] | trim) if ('=' in item) else 'skip' }}"
+  no_log: true
+  when:
+    - ch_target_env_stat.stat.exists
+    - (item | trim) | length > 0
+    - not (item | trim).startswith('#')
+    - "'=' in item"
+
+- name: Resolve effective cluster and environment configuration
+  ansible.builtin.set_fact:
+    eff_compose_project_name: >-
+      {{
+        cli_compose_project_name
+        if (cli_compose_project_name is defined and (cli_compose_project_name | string | length > 0))
+        else (
+          caller_env['COMPOSE_PROJECT_NAME']
+          if ('COMPOSE_PROJECT_NAME' in (caller_env | default({})) and (caller_env['COMPOSE_PROJECT_NAME'] | string | length > 0))
+          else (
+            ch_target_env_map['COMPOSE_PROJECT_NAME']
+            if ('COMPOSE_PROJECT_NAME' in ch_target_env_map and (ch_target_env_map['COMPOSE_PROJECT_NAME'] | string | length > 0))
+            else compose_project_name
+          )
+        )
+      }}
+    eff_clickhouse_image: >-
+      {{
+        cli_clickhouse_image
+        if (cli_clickhouse_image is defined and (cli_clickhouse_image | string | length > 0))
+        else (
+          caller_env['CLICKHOUSE_IMAGE']
+          if ('CLICKHOUSE_IMAGE' in (caller_env | default({})) and (caller_env['CLICKHOUSE_IMAGE'] | string | length > 0))
+          else (
+            ch_target_env_map['CLICKHOUSE_IMAGE']
+            if ('CLICKHOUSE_IMAGE' in ch_target_env_map and (ch_target_env_map['CLICKHOUSE_IMAGE'] | string | length > 0))
+            else clickhouse_image
+          )
+        )
+      }}
+    eff_clickhouse_keeper_image: >-
+      {{
+        cli_clickhouse_keeper_image
+        if (cli_clickhouse_keeper_image is defined and (cli_clickhouse_keeper_image | string | length > 0))
+        else (
+          caller_env['CLICKHOUSE_KEEPER_IMAGE']
+          if ('CLICKHOUSE_KEEPER_IMAGE' in (caller_env | default({})) and (caller_env['CLICKHOUSE_KEEPER_IMAGE'] | string | length > 0))
+          else (
+            ch_target_env_map['CLICKHOUSE_KEEPER_IMAGE']
+            if ('CLICKHOUSE_KEEPER_IMAGE' in ch_target_env_map and (ch_target_env_map['CLICKHOUSE_KEEPER_IMAGE'] | string | length > 0))
+            else clickhouse_keeper_image
+          )
+        )
+      }}
+    eff_cluster_name: >-
+      {{
+        cli_cluster_name
+        if (cli_cluster_name is defined and (cli_cluster_name | string | length > 0))
+        else (
+          caller_env['CLUSTER_NAME']
+          if ('CLUSTER_NAME' in (caller_env | default({})) and (caller_env['CLUSTER_NAME'] | string | length > 0))
+          else (
+            ch_target_env_map['CLUSTER_NAME']
+            if ('CLUSTER_NAME' in ch_target_env_map and (ch_target_env_map['CLUSTER_NAME'] | string | length > 0))
+            else clickhouse_cluster_name
+          )
+        )
+      }}
+    eff_default_node_count: >-
+      {{
+        (
+          cli_default_node_count
+          if (cli_default_node_count is defined and (cli_default_node_count | string | length > 0))
+          else (
+            caller_env['DEFAULT_NODE_COUNT']
+            if ('DEFAULT_NODE_COUNT' in (caller_env | default({})) and (caller_env['DEFAULT_NODE_COUNT'] | string | length > 0))
+            else (
+              ch_target_env_map['DEFAULT_NODE_COUNT']
+              if ('DEFAULT_NODE_COUNT' in ch_target_env_map and (ch_target_env_map['DEFAULT_NODE_COUNT'] | string | length > 0))
+              else clickhouse_default_node_count
+            )
+          )
+        ) | int
+      }}
+    eff_http_port_base: >-
+      {{
+        (
+          cli_http_port_base
+          if (cli_http_port_base is defined and (cli_http_port_base | string | length > 0))
+          else (
+            caller_env['HTTP_PORT_BASE']
+            if ('HTTP_PORT_BASE' in (caller_env | default({})) and (caller_env['HTTP_PORT_BASE'] | string | length > 0))
+            else (
+              ch_target_env_map['HTTP_PORT_BASE']
+              if ('HTTP_PORT_BASE' in ch_target_env_map and (ch_target_env_map['HTTP_PORT_BASE'] | string | length > 0))
+              else clickhouse_http_port_base
+            )
+          )
+        ) | int
+      }}
+    eff_native_port_base: >-
+      {{
+        (
+          cli_native_port_base
+          if (cli_native_port_base is defined and (cli_native_port_base | string | length > 0))
+          else (
+            caller_env['NATIVE_PORT_BASE']
+            if ('NATIVE_PORT_BASE' in (caller_env | default({})) and (caller_env['NATIVE_PORT_BASE'] | string | length > 0))
+            else (
+              ch_target_env_map['NATIVE_PORT_BASE']
+              if ('NATIVE_PORT_BASE' in ch_target_env_map and (ch_target_env_map['NATIVE_PORT_BASE'] | string | length > 0))
+              else clickhouse_native_port_base
+            )
+          )
+        ) | int
+      }}
+    eff_clickhouse_db: >-
+      {{
+        cli_clickhouse_db
+        if (cli_clickhouse_db is defined and (cli_clickhouse_db | string | length > 0))
+        else (
+          caller_env['CLICKHOUSE_DB']
+          if ('CLICKHOUSE_DB' in (caller_env | default({})) and (caller_env['CLICKHOUSE_DB'] | string | length > 0))
+          else (
+            ch_target_env_map['CLICKHOUSE_DB']
+            if ('CLICKHOUSE_DB' in ch_target_env_map and (ch_target_env_map['CLICKHOUSE_DB'] | string | length > 0))
+            else clickhouse_db
+          )
+        )
+      }}
+    eff_clickhouse_user: >-
+      {{
+        cli_clickhouse_user
+        if (cli_clickhouse_user is defined and (cli_clickhouse_user | string | length > 0))
+        else (
+          caller_env['CLICKHOUSE_USER']
+          if ('CLICKHOUSE_USER' in (caller_env | default({})) and (caller_env['CLICKHOUSE_USER'] | string | length > 0))
+          else (
+            ch_target_env_map['CLICKHOUSE_USER']
+            if ('CLICKHOUSE_USER' in ch_target_env_map and (ch_target_env_map['CLICKHOUSE_USER'] | string | length > 0))
+            else clickhouse_user
+          )
+        )
+      }}
+    eff_clickhouse_password: >-
+      {{
+        cli_clickhouse_password
+        if (cli_clickhouse_password is defined)
+        else (
+          caller_env['CLICKHOUSE_PASSWORD']
+          if ('CLICKHOUSE_PASSWORD' in (caller_env | default({})))
+          else (
+            ch_target_env_map['CLICKHOUSE_PASSWORD']
+            if ('CLICKHOUSE_PASSWORD' in ch_target_env_map)
+            else clickhouse_password
+          )
+        )
+      }}
+    eff_clickhouse_cluster_secret: >-
+      {{
+        cli_clickhouse_cluster_secret
+        if (cli_clickhouse_cluster_secret is defined and (cli_clickhouse_cluster_secret | string | length > 0))
+        else (
+          caller_env['CLICKHOUSE_CLUSTER_SECRET']
+          if ('CLICKHOUSE_CLUSTER_SECRET' in (caller_env | default({})) and (caller_env['CLICKHOUSE_CLUSTER_SECRET'] | string | length > 0))
+          else (
+            ch_target_env_map['CLICKHOUSE_CLUSTER_SECRET']
+            if ('CLICKHOUSE_CLUSTER_SECRET' in ch_target_env_map and (ch_target_env_map['CLICKHOUSE_CLUSTER_SECRET'] | string | length > 0))
+            else clickhouse_cluster_secret
+          )
+        )
+      }}
+    eff_rustfs_image: >-
+      {{
+        cli_rustfs_image
+        if (cli_rustfs_image is defined and (cli_rustfs_image | string | length > 0))
+        else (
+          caller_env['RUSTFS_IMAGE']
+          if ('RUSTFS_IMAGE' in (caller_env | default({})) and (caller_env['RUSTFS_IMAGE'] | string | length > 0))
+          else (
+            ch_target_env_map['RUSTFS_IMAGE']
+            if ('RUSTFS_IMAGE' in ch_target_env_map and (ch_target_env_map['RUSTFS_IMAGE'] | string | length > 0))
+            else rustfs_image
+          )
+        )
+      }}
+    eff_rustfs_api_port: >-
+      {{
+        (
+          cli_rustfs_api_port
+          if (cli_rustfs_api_port is defined and (cli_rustfs_api_port | string | length > 0))
+          else (
+            caller_env['RUSTFS_API_PORT']
+            if ('RUSTFS_API_PORT' in (caller_env | default({})) and (caller_env['RUSTFS_API_PORT'] | string | length > 0))
+            else (
+              ch_target_env_map['RUSTFS_API_PORT']
+              if ('RUSTFS_API_PORT' in ch_target_env_map and (ch_target_env_map['RUSTFS_API_PORT'] | string | length > 0))
+              else rustfs_api_port
+            )
+          )
+        ) | int
+      }}
+    eff_rustfs_console_port: >-
+      {{
+        (
+          cli_rustfs_console_port
+          if (cli_rustfs_console_port is defined and (cli_rustfs_console_port | string | length > 0))
+          else (
+            caller_env['RUSTFS_CONSOLE_PORT']
+            if ('RUSTFS_CONSOLE_PORT' in (caller_env | default({})) and (caller_env['RUSTFS_CONSOLE_PORT'] | string | length > 0))
+            else (
+              ch_target_env_map['RUSTFS_CONSOLE_PORT']
+              if ('RUSTFS_CONSOLE_PORT' in ch_target_env_map and (ch_target_env_map['RUSTFS_CONSOLE_PORT'] | string | length > 0))
+              else rustfs_console_port
+            )
+          )
+        ) | int
+      }}
+    eff_rustfs_access_key: >-
+      {{
+        cli_rustfs_access_key
+        if (cli_rustfs_access_key is defined and (cli_rustfs_access_key | string | length > 0))
+        else (
+          caller_env['RUSTFS_ACCESS_KEY']
+          if ('RUSTFS_ACCESS_KEY' in (caller_env | default({})) and (caller_env['RUSTFS_ACCESS_KEY'] | string | length > 0))
+          else (
+            ch_target_env_map['RUSTFS_ACCESS_KEY']
+            if ('RUSTFS_ACCESS_KEY' in ch_target_env_map and (ch_target_env_map['RUSTFS_ACCESS_KEY'] | string | length > 0))
+            else rustfs_access_key
+          )
+        )
+      }}
+    eff_rustfs_secret_key: >-
+      {{
+        cli_rustfs_secret_key
+        if (cli_rustfs_secret_key is defined and (cli_rustfs_secret_key | string | length > 0))
+        else (
+          caller_env['RUSTFS_SECRET_KEY']
+          if ('RUSTFS_SECRET_KEY' in (caller_env | default({})) and (caller_env['RUSTFS_SECRET_KEY'] | string | length > 0))
+          else (
+            ch_target_env_map['RUSTFS_SECRET_KEY']
+            if ('RUSTFS_SECRET_KEY' in ch_target_env_map and (ch_target_env_map['RUSTFS_SECRET_KEY'] | string | length > 0))
+            else rustfs_secret_key
+          )
+        )
+      }}
+    eff_rustfs_bucket: >-
+      {{
+        cli_rustfs_bucket
+        if (cli_rustfs_bucket is defined and (cli_rustfs_bucket | string | length > 0))
+        else (
+          caller_env['RUSTFS_BUCKET']
+          if ('RUSTFS_BUCKET' in (caller_env | default({})) and (caller_env['RUSTFS_BUCKET'] | string | length > 0))
+          else (
+            ch_target_env_map['RUSTFS_BUCKET']
+            if ('RUSTFS_BUCKET' in ch_target_env_map and (ch_target_env_map['RUSTFS_BUCKET'] | string | length > 0))
+            else rustfs_bucket
+          )
+        )
+      }}
+    eff_backup_s3_prefix: >-
+      {{
+        cli_backup_s3_prefix
+        if (cli_backup_s3_prefix is defined and (cli_backup_s3_prefix | string | length > 0))
+        else (
+          caller_env['BACKUP_S3_PREFIX']
+          if ('BACKUP_S3_PREFIX' in (caller_env | default({})) and (caller_env['BACKUP_S3_PREFIX'] | string | length > 0))
+          else (
+            ch_target_env_map['BACKUP_S3_PREFIX']
+            if ('BACKUP_S3_PREFIX' in ch_target_env_map and (ch_target_env_map['BACKUP_S3_PREFIX'] | string | length > 0))
+            else backup_s3_prefix
+          )
+        )
+      }}
+    eff_backup_s3_region: >-
+      {{
+        cli_backup_s3_region
+        if (cli_backup_s3_region is defined and (cli_backup_s3_region | string | length > 0))
+        else (
+          caller_env['BACKUP_S3_REGION']
+          if ('BACKUP_S3_REGION' in (caller_env | default({})) and (caller_env['BACKUP_S3_REGION'] | string | length > 0))
+          else (
+            ch_target_env_map['BACKUP_S3_REGION']
+            if ('BACKUP_S3_REGION' in ch_target_env_map and (ch_target_env_map['BACKUP_S3_REGION'] | string | length > 0))
+            else backup_s3_region
+          )
+        )
+      }}
+  no_log: true
+
+- name: Build Docker Compose environment dictionary
+  ansible.builtin.set_fact:
+    clickhouse_compose_env:
+      COMPOSE_PROJECT_NAME: "{{ eff_compose_project_name }}"
+      CLICKHOUSE_IMAGE: "{{ eff_clickhouse_image }}"
+      CLICKHOUSE_KEEPER_IMAGE: "{{ eff_clickhouse_keeper_image }}"
+      CLUSTER_NAME: "{{ eff_cluster_name }}"
+      DEFAULT_NODE_COUNT: "{{ eff_default_node_count | string }}"
+      HTTP_PORT_BASE: "{{ eff_http_port_base | string }}"
+      NATIVE_PORT_BASE: "{{ eff_native_port_base | string }}"
+      CLICKHOUSE_DB: "{{ eff_clickhouse_db }}"
+      CLICKHOUSE_USER: "{{ eff_clickhouse_user }}"
+      CLICKHOUSE_PASSWORD: "{{ eff_clickhouse_password }}"
+      CLICKHOUSE_CLUSTER_SECRET: "{{ eff_clickhouse_cluster_secret }}"
+      RUSTFS_IMAGE: "{{ eff_rustfs_image }}"
+      RUSTFS_API_PORT: "{{ eff_rustfs_api_port | string }}"
+      RUSTFS_CONSOLE_PORT: "{{ eff_rustfs_console_port | string }}"
+      RUSTFS_ACCESS_KEY: "{{ eff_rustfs_access_key }}"
+      RUSTFS_SECRET_KEY: "{{ eff_rustfs_secret_key }}"
+      RUSTFS_BUCKET: "{{ eff_rustfs_bucket }}"
+      BACKUP_S3_PREFIX: "{{ eff_backup_s3_prefix }}"
+      BACKUP_S3_REGION: "{{ eff_backup_s3_region }}"
+  no_log: true

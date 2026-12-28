@@ -1,0 +1,350 @@
+---
+- name: Set effective E2E test parameters
+  ansible.builtin.set_fact:
+    ch_e2e_db: "{{ test_db | default('ch_cluster_e2e_test') }}"
+    ch_e2e_table: "{{ test_table | default('items') }}"
+    ch_e2e_backup_name: "{{ backup_name if (backup_name is defined and (backup_name | string | length > 0)) else ('e2e-' ~ now(utc=true).strftime('%Y%m%dT%H%M%SZ')) }}"
+    ch_e2e_scale_by: "{{ (scale_by | default(1)) | int }}"
+    ch_e2e_keep: "{{ test_keep | default(false) | bool }}"
+    ch_e2e_initial_count: "{{ eff_current_node_count | int }}"
+    ch_e2e_scaled_count: "{{ (eff_current_node_count | int) + ((scale_by | default(1)) | int) }}"
+
+- name: Validate E2E test parameters
+  ansible.builtin.assert:
+    that:
+      - ch_e2e_db is match('^[a-zA-Z_][a-zA-Z0-9_]*$')
+      - ch_e2e_table is match('^[a-zA-Z_][a-zA-Z0-9_]*$')
+      - ch_e2e_backup_name is match('^[a-zA-Z0-9][a-zA-Z0-9._-]*$')
+      - eff_cluster_name is match('^[a-zA-Z_][a-zA-Z0-9_]*$')
+      - ch_e2e_scale_by >= 1
+      - ch_e2e_initial_count >= 1
+    fail_msg: >-
+      Invalid E2E test parameters: db='{{ ch_e2e_db }}', backup_name='{{ ch_e2e_backup_name }}',
+      scale_by='{{ ch_e2e_scale_by }}', initial_count='{{ ch_e2e_initial_count }}'.
+
+- name: Run 6-stage E2E cluster lifecycle suite with guaranteed restoration
+  block:
+    - name: Stage 1/6 - Run CRUD replication test (keeping test database)
+      ansible.builtin.include_role:
+        name: clickhouse_test
+        tasks_from: crud.yml
+      vars:
+        test_db: "{{ ch_e2e_db }}"
+        test_table: "{{ ch_e2e_table }}"
+        test_node_count: "{{ ch_e2e_initial_count }}"
+        test_keep: true
+
+    - name: Stage 2/6 - Generate topology for scaled-up node count
+      ansible.builtin.include_role:
+        name: clickhouse_topology
+      vars:
+        topology_node_count: "{{ ch_e2e_scaled_count }}"
+
+    - name: Stage 2/6 - Bring up scaled-up ClickHouse containers
+      ansible.builtin.include_role:
+        name: clickhouse_cluster
+        tasks_from: up.yml
+
+    - name: Stage 2/6 - Reload cluster config across scaled-up nodes
+      ansible.builtin.include_role:
+        name: clickhouse_cluster
+        tasks_from: reload_config.yml
+      vars:
+        reload_node_count: "{{ ch_e2e_scaled_count }}"
+
+    - name: Stage 2/6 - Verify system.clusters lists scaled-up node count
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: run_node_query.yml
+      vars:
+        query_node_index: 1
+        query_sql: "SELECT count() FROM system.clusters WHERE cluster = '{{ eff_cluster_name }}'"
+        query_format: ""
+        query_database: ""
+        query_extra_args: []
+        query_multiline: false
+        query_no_log: false
+
+    - name: Stage 2/6 - Assert system.clusters count after scale-up
+      ansible.builtin.assert:
+        that:
+          - (ch_node_query_result.stdout | trim) == (ch_e2e_scaled_count | string)
+        fail_msg: >-
+          FAIL: system.clusters lists {{ ch_e2e_scaled_count }} replica(s) after scale-up
+          Expected: {{ ch_e2e_scaled_count }}
+          Actual: {{ ch_node_query_result.stdout | trim }}
+
+    - name: Stage 2/6 - Join newly added replicas to test table and verify existing rows replicate
+      ansible.builtin.include_tasks: join_new_replica.yml
+      vars:
+        join_db: "{{ ch_e2e_db }}"
+        join_table: "{{ ch_e2e_table }}"
+        join_expected_rows: "1\talpha-updated\t99"
+      loop: "{{ range(ch_e2e_initial_count + 1, ch_e2e_scaled_count + 1) | list }}"
+      loop_control:
+        loop_var: join_node_idx
+
+    - name: Stage 2/6 - Insert row 3 on newly added replica
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: run_node_query.yml
+      vars:
+        query_node_index: "{{ ch_e2e_scaled_count }}"
+        query_sql: "INSERT INTO {{ ch_e2e_db }}.{{ ch_e2e_table }} (id, name, quantity) VALUES (3, 'gamma', 30)"
+        query_format: ""
+        query_database: ""
+        query_extra_args: []
+        query_multiline: false
+        query_no_log: false
+
+    - name: Stage 2/6 - Verify scale-up write replicates to all nodes
+      ansible.builtin.include_tasks: verify_node_rows.yml
+      vars:
+        verify_db: "{{ ch_e2e_db }}"
+        verify_table: "{{ ch_e2e_table }}"
+        verify_expected_rows: "1\talpha-updated\t99\n3\tgamma\t30"
+        verify_label: "Scale-up write replicated to clickhouse-node-{{ verify_node_idx }}"
+      loop: "{{ range(1, ch_e2e_scaled_count + 1) | list }}"
+      loop_control:
+        loop_var: verify_node_idx
+
+    - name: Stage 3/6 - Generate topology for initial node count
+      ansible.builtin.include_role:
+        name: clickhouse_topology
+      vars:
+        topology_node_count: "{{ ch_e2e_initial_count }}"
+
+    - name: Stage 3/6 - Reload cluster config on remaining nodes before stopping scaled-down nodes
+      ansible.builtin.include_role:
+        name: clickhouse_cluster
+        tasks_from: reload_config.yml
+      vars:
+        reload_node_count: "{{ ch_e2e_initial_count }}"
+
+    - name: Stage 3/6 - Stop removed nodes via docker compose up --remove-orphans
+      ansible.builtin.include_role:
+        name: clickhouse_cluster
+        tasks_from: up.yml
+
+    - name: Stage 3/6 - Remove stale node config directories
+      ansible.builtin.include_role:
+        name: clickhouse_topology
+        tasks_from: cleanup_stale.yml
+      vars:
+        active_node_count: "{{ ch_e2e_initial_count }}"
+
+    - name: Stage 3/6 - Purge volumes for scaled-down nodes
+      ansible.builtin.include_role:
+        name: clickhouse_cluster
+        tasks_from: purge_volumes.yml
+      vars:
+        purge_from_index: "{{ ch_e2e_initial_count + 1 }}"
+        purge_to_index: "{{ ch_e2e_scaled_count }}"
+
+    - name: Stage 3/6 - Drop retired Keeper replica metadata
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: run_node_query.yml
+      vars:
+        query_node_index: 1
+        query_sql: "SYSTEM DROP REPLICA 'clickhouse-node-{{ ch_e2e_drop_idx }}' FROM TABLE {{ ch_e2e_db }}.{{ ch_e2e_table }}"
+        query_format: ""
+        query_database: ""
+        query_extra_args: []
+        query_multiline: false
+        query_no_log: false
+      loop: "{{ range(ch_e2e_initial_count + 1, ch_e2e_scaled_count + 1) | list }}"
+      loop_control:
+        loop_var: ch_e2e_drop_idx
+
+    - name: Stage 3/6 - Verify system.clusters lists initial node count after scale-down
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: run_node_query.yml
+      vars:
+        query_node_index: 1
+        query_sql: "SELECT count() FROM system.clusters WHERE cluster = '{{ eff_cluster_name }}'"
+        query_format: ""
+        query_database: ""
+        query_extra_args: []
+        query_multiline: false
+        query_no_log: false
+
+    - name: Stage 3/6 - Assert system.clusters count after scale-down
+      ansible.builtin.assert:
+        that:
+          - (ch_node_query_result.stdout | trim) == (ch_e2e_initial_count | string)
+        fail_msg: >-
+          FAIL: system.clusters lists {{ ch_e2e_initial_count }} replica(s) after scale-down
+          Expected: {{ ch_e2e_initial_count }}
+          Actual: {{ ch_node_query_result.stdout | trim }}
+
+    - name: Stage 3/6 - Insert row 4 on node 1 to verify post-scale-down replication
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: run_node_query.yml
+      vars:
+        query_node_index: 1
+        query_sql: "INSERT INTO {{ ch_e2e_db }}.{{ ch_e2e_table }} (id, name, quantity) VALUES (4, 'delta', 40)"
+        query_format: ""
+        query_database: ""
+        query_extra_args: []
+        query_multiline: false
+        query_no_log: false
+
+    - name: Stage 3/6 - Verify post-scale-down rows across remaining nodes
+      ansible.builtin.include_tasks: verify_node_rows.yml
+      vars:
+        verify_db: "{{ ch_e2e_db }}"
+        verify_table: "{{ ch_e2e_table }}"
+        verify_expected_rows: "1\talpha-updated\t99\n3\tgamma\t30\n4\tdelta\t40"
+        verify_label: "Post-scale-down data verified on clickhouse-node-{{ verify_node_idx }}"
+      loop: "{{ range(1, ch_e2e_initial_count + 1) | list }}"
+      loop_control:
+        loop_var: verify_node_idx
+
+    - name: Stage 4/6 - Save database backup to S3
+      ansible.builtin.include_role:
+        name: clickhouse_backup
+        tasks_from: save.yml
+      vars:
+        backup_name: "{{ ch_e2e_backup_name }}"
+        backup_scope: db
+        backup_target: "{{ ch_e2e_db }}"
+
+    - name: Stage 5/6 - List backups in S3
+      ansible.builtin.include_role:
+        name: clickhouse_backup
+        tasks_from: list.yml
+      vars:
+        result_output_file: ""
+
+    - name: Stage 5/6 - Assert newly created backup is listed in S3
+      ansible.builtin.assert:
+        that:
+          - ch_backup_list_output is regex('(?m)^' ~ (ch_e2e_backup_name | regex_escape) ~ '\s')
+        fail_msg: >-
+          FAIL: Expected backup '{{ ch_e2e_backup_name }}' was not found in backup list output.
+          Output:
+          {{ ch_backup_list_output }}
+
+    - name: Stage 6/6 - Drop test database to simulate data loss
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: run_node_query.yml
+      vars:
+        query_node_index: 1
+        query_sql: "DROP DATABASE IF EXISTS {{ ch_e2e_db }} ON CLUSTER {{ eff_cluster_name }} SYNC"
+        query_format: ""
+        query_database: ""
+        query_extra_args: []
+        query_multiline: false
+        query_no_log: false
+
+    - name: Stage 6/6 - Verify test database was removed before restore
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: run_node_query.yml
+      vars:
+        query_node_index: 1
+        query_sql: "SELECT count() FROM system.databases WHERE name = '{{ ch_e2e_db }}'"
+        query_format: ""
+        query_database: ""
+        query_extra_args: []
+        query_multiline: false
+        query_no_log: false
+
+    - name: Stage 6/6 - Assert test database count is 0 before restore
+      ansible.builtin.assert:
+        that:
+          - (ch_node_query_result.stdout | trim) == "0"
+        fail_msg: >-
+          FAIL: Database '{{ ch_e2e_db }}' removed before restore
+          Expected: 0
+          Actual: {{ ch_node_query_result.stdout | trim }}
+
+    - name: Stage 6/6 - Restore database from S3 backup
+      ansible.builtin.include_role:
+        name: clickhouse_backup
+        tasks_from: load.yml
+      vars:
+        backup_name: "{{ ch_e2e_backup_name }}"
+        backup_scope: db
+        backup_target: "{{ ch_e2e_db }}"
+        backup_as_db: ""
+        backup_allow_non_empty: false
+        backup_drop_existing: false
+
+    - name: Stage 6/6 - Verify restored data across all active replicas
+      ansible.builtin.include_tasks: verify_node_rows.yml
+      vars:
+        verify_db: "{{ ch_e2e_db }}"
+        verify_table: "{{ ch_e2e_table }}"
+        verify_expected_rows: "1\talpha-updated\t99\n3\tgamma\t30\n4\tdelta\t40"
+        verify_label: "Restored data verified on clickhouse-node-{{ verify_node_idx }}"
+      loop: "{{ range(1, ch_e2e_initial_count + 1) | list }}"
+      loop_control:
+        loop_var: verify_node_idx
+  always:
+    - name: Re-read target .node-count to detect any partial scale-up
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: resolve_node_count.yml
+      ignore_errors: true
+
+    - name: Capture current node count before restoration cleanup
+      ansible.builtin.set_fact:
+        ch_e2e_cleanup_current_count: "{{ eff_current_node_count | int }}"
+      ignore_errors: true
+
+    - name: Restore cluster back to initial node count if still scaled up
+      when: (ch_e2e_cleanup_current_count | default(ch_e2e_initial_count) | int) > (ch_e2e_initial_count | int)
+      ignore_errors: true
+      block:
+        - name: Regenerate topology for initial node count
+          ansible.builtin.include_role:
+            name: clickhouse_topology
+          vars:
+            topology_node_count: "{{ ch_e2e_initial_count }}"
+
+        - name: Reload config on initial nodes during cleanup
+          ansible.builtin.include_role:
+            name: clickhouse_cluster
+            tasks_from: reload_config.yml
+          vars:
+            reload_node_count: "{{ ch_e2e_initial_count }}"
+
+        - name: Stop extra containers during cleanup
+          ansible.builtin.include_role:
+            name: clickhouse_cluster
+            tasks_from: up.yml
+
+        - name: Remove stale config directories during cleanup
+          ansible.builtin.include_role:
+            name: clickhouse_topology
+            tasks_from: cleanup_stale.yml
+          vars:
+            active_node_count: "{{ ch_e2e_initial_count }}"
+
+        - name: Purge extra node volumes during cleanup
+          ansible.builtin.include_role:
+            name: clickhouse_cluster
+            tasks_from: purge_volumes.yml
+          vars:
+            purge_from_index: "{{ (ch_e2e_initial_count | int) + 1 }}"
+            purge_to_index: "{{ ch_e2e_cleanup_current_count | int }}"
+
+    - name: Drop temporary E2E test database unless --keep is specified
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: run_node_query.yml
+      vars:
+        query_node_index: 1
+        query_sql: "DROP DATABASE IF EXISTS {{ ch_e2e_db }} ON CLUSTER {{ eff_cluster_name }} SYNC"
+        query_format: ""
+        query_database: ""
+        query_extra_args: []
+        query_multiline: false
+        query_no_log: false
+      ignore_errors: true
+      when: not ch_e2e_keep

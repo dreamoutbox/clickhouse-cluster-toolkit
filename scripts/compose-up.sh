@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Brings up the 3-node ClickHouse Keeper ensemble and ClickHouse Server cluster.
-# Generates topology files automatically for the requested or persisted node count (default: 3).
+# Brings up the 3-node ClickHouse Keeper ensemble, RustFS S3, and ClickHouse Server cluster
+# by delegating to the Ansible compose_up playbook.
 #
 # Usage:
 #   ./scripts/compose-up.sh [--nodes N]
@@ -8,31 +8,34 @@
 # Examples:
 #   ./scripts/compose-up.sh
 #   ./scripts/compose-up.sh --nodes 3
-#   ./scripts/compose-up.sh --nodes 5
+#   TARGET_ENV=vps ./scripts/compose-up.sh --nodes 5
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+# shellcheck source=./shared/capture_env_overrides.sh
+source "${PROJECT_ROOT}/scripts/shared/capture_env_overrides.sh"
 # shellcheck source=./shared/load_env.sh
 source "${PROJECT_ROOT}/scripts/shared/load_env.sh"
-# shellcheck source=./shared/run_compose.sh
-source "${PROJECT_ROOT}/scripts/shared/run_compose.sh"
-# shellcheck source=./shared/get_node_count.sh
-source "${PROJECT_ROOT}/scripts/shared/get_node_count.sh"
 # shellcheck source=./shared/validate_positive_int.sh
 source "${PROJECT_ROOT}/scripts/shared/validate_positive_int.sh"
-# shellcheck source=./shared/log_info.sh
-source "${PROJECT_ROOT}/scripts/shared/log_info.sh"
+# shellcheck source=./shared/run_playbook.sh
+source "${PROJECT_ROOT}/scripts/shared/run_playbook.sh"
 
+capture_env_overrides
 load_env "${PROJECT_ROOT}"
 
 target_nodes=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --nodes)
-      target_nodes="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --nodes requires a value." >&2
+        exit 1
+      fi
+      target_nodes="$2"
       shift 2
       ;;
     -h|--help)
@@ -46,25 +49,22 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "${target_nodes}" ]]; then
-  target_nodes="$(get_node_count "${PROJECT_ROOT}")"
+if [[ -n "${target_nodes}" ]]; then
+  validate_positive_int "${target_nodes}" "nodes"
 fi
 
-validate_positive_int "${target_nodes}" "nodes"
+base_tmp="${TMPDIR:-/tmp}"
+base_tmp="${base_tmp%/}"
+vars_file="$(mktemp "${base_tmp}/ch-vars.XXXXXX")"
+trap 'rm -f "${vars_file:-}"' EXIT
 
-"${PROJECT_ROOT}/scripts/subs/generate/sync_topology_files.sh" "${target_nodes}"
-
-log_info "Starting ClickHouse Keeper ensemble, RustFS S3, and ${target_nodes} ClickHouse node(s)..."
-run_compose "${PROJECT_ROOT}" up -d --wait --remove-orphans
-
-"${PROJECT_ROOT}/scripts/subs/generate/cleanup_stale_node_configs.sh" "${target_nodes}"
-"${PROJECT_ROOT}/scripts/subs/cluster/reload_nodes_config.sh" "${target_nodes}"
-"${PROJECT_ROOT}/scripts/subs/backup/ensure_s3_bucket.sh"
-
-log_info "Cluster '${CLUSTER_NAME}' is up with ${target_nodes} replica(s):"
-for ((i = 1; i <= target_nodes; i++)); do
-  http_port=$((HTTP_PORT_BASE + i - 1))
-  native_port=$((NATIVE_PORT_BASE + i - 1))
-  echo "  - clickhouse-node-${i}: HTTP http://localhost:${http_port} | Native localhost:${native_port}"
+json_args=(--output "${vars_file}")
+if [[ -n "${target_nodes}" ]]; then
+  json_args+=(--int-var "cli_node_count=${target_nodes}")
+fi
+for kv in ${CAPTURED_ENV_OVERRIDES[@]+"${CAPTURED_ENV_OVERRIDES[@]}"}; do
+  json_args+=(--env-override "${kv}")
 done
-echo "  - rustfs: S3 API http://localhost:${RUSTFS_API_PORT} | Console http://localhost:${RUSTFS_CONSOLE_PORT} (bucket: ${RUSTFS_BUCKET})"
+
+python3 -B "${PROJECT_ROOT}/scripts/shared/write_vars_json.py" "${json_args[@]}"
+run_playbook "${PROJECT_ROOT}" "ansible/playbooks/compose_up.yml" -e "@${vars_file}"

@@ -1,0 +1,7 @@
+clickhouse_target_env: local
+clickhouse_is_remote: false
+clickhouse_project_dir: "{{ playbook_dir | dirname | dirname }}"
+clickhouse_public_host: localhost
+clickhouse_sync_project: false
+clickhouse_docker_become: false
+clickhouse_seed_env_if_missing: false

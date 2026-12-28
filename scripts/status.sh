@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Displays container status, active ClickHouse cluster topology, and Keeper connectivity.
+# Displays container status, active ClickHouse cluster topology, and Keeper connectivity
+# by delegating to the Ansible status playbook.
 #
 # Usage:
 #   ./scripts/status.sh
@@ -12,31 +13,38 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+# shellcheck source=./shared/capture_env_overrides.sh
+source "${PROJECT_ROOT}/scripts/shared/capture_env_overrides.sh"
 # shellcheck source=./shared/load_env.sh
 source "${PROJECT_ROOT}/scripts/shared/load_env.sh"
-# shellcheck source=./shared/run_compose.sh
-source "${PROJECT_ROOT}/scripts/shared/run_compose.sh"
-# shellcheck source=./shared/get_node_count.sh
-source "${PROJECT_ROOT}/scripts/shared/get_node_count.sh"
-# shellcheck source=./shared/run_node_query.sh
-source "${PROJECT_ROOT}/scripts/shared/run_node_query.sh"
+# shellcheck source=./shared/run_playbook_captured.sh
+source "${PROJECT_ROOT}/scripts/shared/run_playbook_captured.sh"
 
+capture_env_overrides
 load_env "${PROJECT_ROOT}"
 
-current_count="$(get_node_count "${PROJECT_ROOT}")"
-echo "Cluster: ${CLUSTER_NAME} | Configured replicas: ${current_count}"
-echo ""
-echo "=== Containers ==="
-run_compose "${PROJECT_ROOT}" ps
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      echo "Usage: $0"
+      exit 0
+      ;;
+    *)
+      echo "Error: Unknown argument '$1'. Usage: $0" >&2
+      exit 1
+      ;;
+  esac
+done
 
-echo ""
-echo "=== system.clusters (${CLUSTER_NAME}) ==="
-run_node_query "${PROJECT_ROOT}" 1 \
-  "SELECT cluster, shard_num, replica_num, host_name, port, is_local FROM system.clusters WHERE cluster = '${CLUSTER_NAME}' ORDER BY shard_num, replica_num" \
-  "PrettyCompact"
+base_tmp="${TMPDIR:-/tmp}"
+base_tmp="${base_tmp%/}"
+vars_file="$(mktemp "${base_tmp}/ch-vars.XXXXXX")"
+trap 'rm -f "${vars_file:-}"' EXIT
 
-echo ""
-echo "=== ClickHouse Keeper root ==="
-run_node_query "${PROJECT_ROOT}" 1 \
-  "SELECT name, path FROM system.zookeeper WHERE path = '/' ORDER BY name" \
-  "PrettyCompact"
+json_args=(--output "${vars_file}")
+for kv in ${CAPTURED_ENV_OVERRIDES[@]+"${CAPTURED_ENV_OVERRIDES[@]}"}; do
+  json_args+=(--env-override "${kv}")
+done
+
+python3 -B "${PROJECT_ROOT}/scripts/shared/write_vars_json.py" "${json_args[@]}"
+run_playbook_captured "${PROJECT_ROOT}" "ansible/playbooks/status.yml" -e "@${vars_file}"

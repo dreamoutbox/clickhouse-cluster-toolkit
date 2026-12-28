@@ -1,0 +1,89 @@
+---
+- name: Bring up ClickHouse Keeper ensemble, RustFS S3, and ClickHouse Server cluster
+  hosts: clickhouse_hosts
+  gather_facts: false
+  tasks:
+    - name: Sync project files to remote host when enabled
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: sync_project.yml
+
+    - name: Load target environment configuration
+      ansible.builtin.include_role:
+        name: clickhouse_common
+
+    - name: Verify Docker Compose v2 and Python 3 prerequisites
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: check_prereqs.yml
+
+    - name: Resolve current persisted or default node count
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: resolve_node_count.yml
+
+    - name: Determine target node count for compose-up
+      ansible.builtin.set_fact:
+        ch_up_target_nodes: >-
+          {{
+            cli_node_count
+            if (cli_node_count is defined and (cli_node_count | string | length > 0))
+            else eff_current_node_count
+          }}
+
+    - name: Validate target node count is a positive integer
+      ansible.builtin.assert:
+        that:
+          - (ch_up_target_nodes | string) is match('^[1-9][0-9]*$')
+        fail_msg: "Error: nodes must be a positive integer (>= 1), got '{{ ch_up_target_nodes }}'."
+
+    - name: Generate ClickHouse cluster topology files
+      ansible.builtin.include_role:
+        name: clickhouse_topology
+      vars:
+        topology_node_count: "{{ ch_up_target_nodes | int }}"
+
+    - name: Start cluster containers via docker compose up
+      ansible.builtin.include_role:
+        name: clickhouse_cluster
+        tasks_from: up.yml
+
+    - name: Remove stale per-node config directories
+      ansible.builtin.include_role:
+        name: clickhouse_topology
+        tasks_from: cleanup_stale.yml
+      vars:
+        active_node_count: "{{ ch_up_target_nodes | int }}"
+
+    - name: Reload ClickHouse config across active nodes
+      ansible.builtin.include_role:
+        name: clickhouse_cluster
+        tasks_from: reload_config.yml
+      vars:
+        reload_node_count: "{{ ch_up_target_nodes | int }}"
+
+    - name: Resolve S3 configuration for default RustFS bucket
+      ansible.builtin.include_role:
+        name: clickhouse_backup
+        tasks_from: resolve_s3.yml
+
+    - name: Ensure local RustFS bucket exists
+      ansible.builtin.include_role:
+        name: clickhouse_backup
+        tasks_from: ensure_bucket.yml
+      when: s3_is_local_rustfs | bool
+
+    - name: Print cluster and RustFS endpoints
+      ansible.builtin.debug:
+        msg:
+          - "Cluster '{{ eff_cluster_name }}' is up with {{ ch_up_target_nodes | int }} replica(s):"
+          - >-
+            {{
+              range(1, (ch_up_target_nodes | int) + 1)
+              | map('int')
+              | map('regex_replace', '^(.*)$', 'clickhouse-node-\1')
+              | list
+            }}
+          - "HTTP base: http://{{ clickhouse_public_host }}:{{ eff_http_port_base }}..{{ (eff_http_port_base | int) + (ch_up_target_nodes | int) - 1 }}"
+          - "Native base: {{ clickhouse_public_host }}:{{ eff_native_port_base }}..{{ (eff_native_port_base | int) + (ch_up_target_nodes | int) - 1 }}"
+          - "rustfs: S3 API http://{{ clickhouse_public_host }}:{{ eff_rustfs_api_port }} | Console http://{{ clickhouse_public_host }}:{{ eff_rustfs_console_port }} (bucket: {{ eff_rustfs_bucket }})"

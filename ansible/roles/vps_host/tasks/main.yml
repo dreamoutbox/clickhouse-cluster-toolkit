@@ -1,0 +1,132 @@
+---
+- name: Check whether Docker Compose v2 is already installed
+  ansible.builtin.command:
+    argv:
+      - docker
+      - compose
+      - version
+  changed_when: false
+  failed_when: false
+  register: ch_vps_compose_check
+
+- name: Check whether python3 is already installed
+  ansible.builtin.command:
+    argv:
+      - python3
+      - --version
+  changed_when: false
+  failed_when: false
+  register: ch_vps_python_check
+
+- name: Install Docker Engine, Compose v2, and Python 3 prerequisites when missing
+  when: ch_vps_compose_check.rc != 0 or ch_vps_python_check.rc != 0
+  block:
+    - name: Verify supported OS family for automated Docker setup
+      ansible.builtin.assert:
+        that:
+          - ansible_os_family in ['Debian', 'RedHat']
+        fail_msg: >-
+          Unsupported OS family '{{ ansible_os_family }}'.
+          Please install Docker Engine, Compose v2 plugin, and Python 3 manually.
+
+    - name: Install Docker Engine and Compose v2 on Debian/Ubuntu
+      when: ansible_os_family == 'Debian'
+      block:
+        - name: Install base apt packages
+          ansible.builtin.apt:
+            name:
+              - ca-certificates
+              - curl
+              - gnupg
+              - python3
+            state: present
+            update_cache: true
+
+        - name: Ensure /etc/apt/keyrings exists
+          ansible.builtin.file:
+            path: /etc/apt/keyrings
+            state: directory
+            mode: "0755"
+
+        - name: Download Docker official GPG key
+          ansible.builtin.get_url:
+            url: "https://download.docker.com/linux/{{ ansible_distribution | lower }}/gpg"
+            dest: "{{ vps_docker_apt_keyring_path }}"
+            mode: "0644"
+
+        - name: Add Docker apt repository
+          ansible.builtin.copy:
+            content: >-
+              deb [arch={{ 'amd64' if ansible_architecture == 'x86_64' else ('arm64' if ansible_architecture in ['aarch64', 'arm64'] else ansible_architecture) }} signed-by={{ vps_docker_apt_keyring_path }}]
+              https://download.docker.com/linux/{{ ansible_distribution | lower }} {{ ansible_distribution_release }} stable
+            dest: /etc/apt/sources.list.d/docker.list
+            mode: "0644"
+
+        - name: Install Docker Engine and Compose v2 plugin via apt
+          ansible.builtin.apt:
+            name:
+              - docker-ce
+              - docker-ce-cli
+              - containerd.io
+              - docker-buildx-plugin
+              - docker-compose-plugin
+            state: present
+            update_cache: true
+
+    - name: Install Docker Engine and Compose v2 on RHEL/Fedora
+      when: ansible_os_family == 'RedHat'
+      block:
+        - name: Install base dnf packages
+          ansible.builtin.dnf:
+            name:
+              - ca-certificates
+              - curl
+              - python3
+              - dnf-plugins-core
+            state: present
+
+        - name: Configure Docker dnf repository
+          ansible.builtin.get_url:
+            url: "https://download.docker.com/linux/{{ 'fedora' if ansible_distribution == 'Fedora' else 'centos' }}/docker-ce.repo"
+            dest: /etc/yum.repos.d/docker-ce.repo
+            mode: "0644"
+
+        - name: Install Docker Engine and Compose v2 plugin via dnf
+          ansible.builtin.dnf:
+            name:
+              - docker-ce
+              - docker-ce-cli
+              - containerd.io
+              - docker-buildx-plugin
+              - docker-compose-plugin
+            state: present
+
+- name: Ensure Docker service is started and enabled
+  ansible.builtin.service:
+    name: docker
+    state: started
+    enabled: true
+
+- name: Add SSH user to docker group when non-root
+  ansible.builtin.user:
+    name: "{{ ansible_user }}"
+    groups: docker
+    append: true
+  when:
+    - ansible_user is defined
+    - ansible_user | length > 0
+    - ansible_user != 'root'
+
+- name: Ensure clickhouse_project_dir exists and is owned by SSH user
+  ansible.builtin.file:
+    path: "{{ clickhouse_project_dir }}"
+    state: directory
+    owner: "{{ ansible_user | default(omit) }}"
+    mode: "0755"
+
+- name: Sync ClickHouse cluster toolkit files to target VPS
+  ansible.builtin.include_role:
+    name: clickhouse_common
+    tasks_from: sync_project.yml
+  vars:
+    clickhouse_sync_project: true

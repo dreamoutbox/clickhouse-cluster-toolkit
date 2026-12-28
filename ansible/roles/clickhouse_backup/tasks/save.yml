@@ -1,0 +1,71 @@
+---
+- name: Validate backup name and cluster name
+  ansible.builtin.assert:
+    that:
+      - backup_name is defined
+      - backup_name is match('^[a-zA-Z0-9][a-zA-Z0-9._-]*$')
+      - eff_cluster_name is match('^[a-zA-Z_][a-zA-Z0-9_]*$')
+      - (backup_scope | default('all')) in ['all', 'db', 'table']
+    fail_msg: "Invalid backup parameters for save: backup_name='{{ backup_name | default('') }}', scope='{{ backup_scope | default('all') }}'."
+
+- name: Validate database backup target
+  ansible.builtin.assert:
+    that:
+      - backup_target is defined
+      - backup_target is match('^[a-zA-Z_][a-zA-Z0-9_]*$')
+    fail_msg: "Error: --db must be a valid SQL identifier, got '{{ backup_target | default('') }}'."
+  when: (backup_scope | default('all')) == 'db'
+
+- name: Validate table backup target
+  ansible.builtin.assert:
+    that:
+      - backup_target is defined
+      - backup_target is match('^[a-zA-Z_][a-zA-Z0-9_]*\.[a-zA-Z_][a-zA-Z0-9_]*$')
+    fail_msg: "Error: --table must be formatted as <database>.<table>, got '{{ backup_target | default('') }}'."
+  when: (backup_scope | default('all')) == 'table'
+
+- name: Resolve S3 backup configuration
+  ansible.builtin.include_tasks: resolve_s3.yml
+
+- name: Ensure local RustFS bucket exists before saving backup
+  ansible.builtin.include_tasks: ensure_bucket.yml
+  when: s3_is_local_rustfs | bool
+
+- name: Build ClickHouse BACKUP SQL statement
+  ansible.builtin.set_fact:
+    ch_backup_target_clause: >-
+      {{
+        'ALL EXCEPT DATABASES system, INFORMATION_SCHEMA, information_schema'
+        if ((backup_scope | default('all')) == 'all')
+        else (
+          ('DATABASE ' ~ backup_target)
+          if ((backup_scope | default('all')) == 'db')
+          else ('TABLE ' ~ backup_target)
+        )
+      }}
+
+- name: Execute ClickHouse BACKUP ON CLUSTER
+  ansible.builtin.include_role:
+    name: clickhouse_common
+    tasks_from: run_node_query.yml
+  vars:
+    query_node_index: 1
+    query_sql: "BACKUP {{ ch_backup_target_clause }} ON CLUSTER {{ eff_cluster_name }} TO S3('{{ _esc_url }}', '{{ _esc_key }}', '{{ _esc_secret }}')"
+    query_format: "PrettyCompact"
+    query_database: ""
+    query_extra_args: []
+    query_multiline: false
+    query_no_log: true
+    _bs: "\\"
+    _sq: "'"
+    _esc_url: >-
+      {{ s3_backup_url | replace(_bs, _bs ~ _bs) | replace(_sq, _bs ~ _sq) }}
+    _esc_key: >-
+      {{ s3_access_key | replace(_bs, _bs ~ _bs) | replace(_sq, _bs ~ _sq) }}
+    _esc_secret: >-
+      {{ s3_secret_key | replace(_bs, _bs ~ _bs) | replace(_sq, _bs ~ _sq) }}
+  no_log: true
+
+- name: Log saved backup details
+  ansible.builtin.debug:
+    msg: "Backup '{{ backup_name }}' completed ({{ s3_backup_url }})."

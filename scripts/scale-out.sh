@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Scales out the ClickHouse cluster by adding replica nodes without restarting existing nodes.
-# Updates cluster.xml and live-reloads configuration across all nodes.
+# Scales out the ClickHouse cluster by adding replica nodes without restarting existing nodes
+# by delegating to the Ansible scale_out playbook.
 #
 # Usage:
 #   ./scripts/scale-out.sh [add_count]
@@ -16,28 +16,24 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+# shellcheck source=./shared/capture_env_overrides.sh
+source "${PROJECT_ROOT}/scripts/shared/capture_env_overrides.sh"
 # shellcheck source=./shared/load_env.sh
 source "${PROJECT_ROOT}/scripts/shared/load_env.sh"
-# shellcheck source=./shared/run_compose.sh
-source "${PROJECT_ROOT}/scripts/shared/run_compose.sh"
-# shellcheck source=./shared/get_node_count.sh
-source "${PROJECT_ROOT}/scripts/shared/get_node_count.sh"
 # shellcheck source=./shared/validate_positive_int.sh
 source "${PROJECT_ROOT}/scripts/shared/validate_positive_int.sh"
-# shellcheck source=./shared/log_info.sh
-source "${PROJECT_ROOT}/scripts/shared/log_info.sh"
+# shellcheck source=./shared/run_playbook.sh
+source "${PROJECT_ROOT}/scripts/shared/run_playbook.sh"
 
+capture_env_overrides
 load_env "${PROJECT_ROOT}"
 
-current_count="$(get_node_count "${PROJECT_ROOT}")"
-validate_positive_int "${current_count}" "current node count"
-
 target_count=""
-add_count="1"
+add_count=""
 
 case "${1:-}" in
   "")
-    target_count=$((current_count + add_count))
+    add_count="1"
     ;;
   --to)
     target_count="${2:-}"
@@ -58,24 +54,23 @@ case "${1:-}" in
       echo "Error: Unexpected argument '$2'. Usage: $0 [add_count | --to N]" >&2
       exit 1
     fi
-    target_count=$((current_count + add_count))
     ;;
 esac
 
-if ((target_count <= current_count)); then
-  echo "Error: Target node count (${target_count}) must be greater than current count (${current_count}). Use scale-down.sh to reduce nodes." >&2
-  exit 1
+base_tmp="${TMPDIR:-/tmp}"
+base_tmp="${base_tmp%/}"
+vars_file="$(mktemp "${base_tmp}/ch-vars.XXXXXX")"
+trap 'rm -f "${vars_file:-}"' EXIT
+
+json_args=(--output "${vars_file}")
+if [[ -n "${target_count}" ]]; then
+  json_args+=(--int-var "cli_target_node_count=${target_count}")
+else
+  json_args+=(--int-var "cli_add_count=${add_count}")
 fi
-
-log_info "Scaling out cluster '${CLUSTER_NAME}': ${current_count} -> ${target_count} node(s)..."
-"${PROJECT_ROOT}/scripts/subs/generate/sync_topology_files.sh" "${target_count}"
-
-run_compose "${PROJECT_ROOT}" up -d --wait --remove-orphans
-"${PROJECT_ROOT}/scripts/subs/cluster/reload_nodes_config.sh" "${target_count}"
-
-log_info "Scale-out complete (${target_count} total replicas). Newly added node(s):"
-for ((i = current_count + 1; i <= target_count; i++)); do
-  http_port=$((HTTP_PORT_BASE + i - 1))
-  native_port=$((NATIVE_PORT_BASE + i - 1))
-  echo "  - clickhouse-node-${i}: HTTP http://localhost:${http_port} | Native localhost:${native_port}"
+for kv in ${CAPTURED_ENV_OVERRIDES[@]+"${CAPTURED_ENV_OVERRIDES[@]}"}; do
+  json_args+=(--env-override "${kv}")
 done
+
+python3 -B "${PROJECT_ROOT}/scripts/shared/write_vars_json.py" "${json_args[@]}"
+run_playbook "${PROJECT_ROOT}" "ansible/playbooks/scale_out.yml" -e "@${vars_file}"

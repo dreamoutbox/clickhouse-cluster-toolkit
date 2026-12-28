@@ -1,0 +1,3 @@
+---
+- name: Load target environment configuration
+  ansible.builtin.include_tasks: load_target_env.yml

@@ -1,0 +1,75 @@
+---
+- name: Check whether generated/docker-compose.nodes.yml exists
+  ansible.builtin.stat:
+    path: "{{ clickhouse_project_dir }}/generated/docker-compose.nodes.yml"
+  register: ch_nodes_compose_stat
+
+- name: Build clickhouse-client command arguments
+  ansible.builtin.set_fact:
+    ch_node_query_argv: >-
+      {{
+        [
+          'docker', 'compose',
+          '--project-directory', clickhouse_project_dir,
+          '-p', eff_compose_project_name,
+          '-f', 'docker-compose.yml'
+        ]
+        + (['-f', 'generated/docker-compose.nodes.yml'] if ch_nodes_compose_stat.stat.exists else [])
+        + [
+          'exec', '-T',
+          'clickhouse-node-' ~ ((query_node_index | default(1)) | string),
+          'clickhouse-client',
+          '--user', eff_clickhouse_user
+        ]
+        + (['--password', eff_clickhouse_password] if ((eff_clickhouse_password | default('')) | length > 0) else [])
+        + (['--database', query_database] if ((query_database | default('')) | length > 0) else [])
+        + (['--format', query_format] if ((query_format | default('')) | length > 0) else [])
+        + (['--multiline'] if (query_multiline | default(false) | bool) else [])
+        + ['--query', query_sql]
+        + (query_extra_args | default([]))
+      }}
+  no_log: true
+
+- name: Execute ClickHouse node query without sensitive credentials
+  ansible.builtin.command:
+    argv: "{{ ch_node_query_argv }}"
+    stdin: ""
+  environment: "{{ clickhouse_compose_env }}"
+  become: "{{ clickhouse_docker_become | bool }}"
+  changed_when: false
+  register: ch_node_query_plain_result
+  when:
+    - (eff_clickhouse_password | default('') | length == 0)
+    - not (query_no_log | default(false) | bool)
+
+- name: Execute ClickHouse node query with secret redaction
+  when:
+    - (eff_clickhouse_password | default('') | length > 0) or (query_no_log | default(false) | bool)
+  block:
+    - name: Run ClickHouse node query (no_log)
+      ansible.builtin.command:
+        argv: "{{ ch_node_query_argv }}"
+        stdin: ""
+      environment: "{{ clickhouse_compose_env }}"
+      become: "{{ clickhouse_docker_become | bool }}"
+      changed_when: false
+      no_log: true
+      register: ch_node_query_secret_result
+  rescue:
+    - name: Fail with redacted ClickHouse query error
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: redact_and_fail.yml
+      vars:
+        redact_failed_result: "{{ ansible_failed_result }}"
+        redact_default_msg: "ClickHouse query failed"
+
+- name: Record unified query result
+  ansible.builtin.set_fact:
+    ch_node_query_result: >-
+      {{
+        ch_node_query_secret_result
+        if ((eff_clickhouse_password | default('') | length > 0) or (query_no_log | default(false) | bool))
+        else ch_node_query_plain_result
+      }}
+  no_log: true

@@ -1,0 +1,7 @@
+---
+- name: Bootstrap remote VPS host for ClickHouse cluster toolkit
+  hosts: clickhouse_hosts
+  gather_facts: true
+  become: true
+  roles:
+    - role: vps_host

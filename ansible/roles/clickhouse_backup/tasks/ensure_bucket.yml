@@ -1,0 +1,31 @@
+---
+- name: Ensure S3 bucket exists on target endpoint
+  block:
+    - name: Run s3_ensure_bucket.py
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -B
+          - "{{ clickhouse_project_dir }}/scripts/subs/backup/s3_ensure_bucket.py"
+          - --endpoint
+          - "{{ s3_host_endpoint }}"
+          - --bucket
+          - "{{ s3_bucket }}"
+          - --region
+          - "{{ s3_region }}"
+          - --url-style
+          - "{{ s3_url_style }}"
+      environment:
+        S3_EFFECTIVE_ACCESS_KEY: "{{ s3_access_key }}"
+        S3_EFFECTIVE_SECRET_KEY: "{{ s3_secret_key }}"
+      no_log: true
+      register: ch_ensure_bucket_result
+      changed_when: (ch_ensure_bucket_result.stdout | trim) == 'created'
+  rescue:
+    - name: Fail with redacted S3 bucket check error
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: redact_and_fail.yml
+      vars:
+        redact_failed_result: "{{ ansible_failed_result }}"
+        redact_default_msg: "s3_ensure_bucket.py failed"

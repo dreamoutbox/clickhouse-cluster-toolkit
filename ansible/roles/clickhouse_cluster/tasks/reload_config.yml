@@ -1,0 +1,23 @@
+---
+- name: Validate reload_node_count
+  ansible.builtin.assert:
+    that:
+      - reload_node_count is defined
+      - (reload_node_count | string) is match('^[1-9][0-9]*$')
+    fail_msg: "reload_node_count must be a positive integer (>= 1), got '{{ reload_node_count | default('') }}'."
+
+- name: Reload ClickHouse configuration across active nodes
+  ansible.builtin.include_role:
+    name: clickhouse_common
+    tasks_from: run_node_query.yml
+  vars:
+    query_node_index: "{{ ch_reload_idx }}"
+    query_sql: "SYSTEM RELOAD CONFIG"
+    query_format: ""
+    query_database: ""
+    query_extra_args: []
+    query_multiline: false
+    query_no_log: false
+  loop: "{{ range(1, (reload_node_count | int) + 1) | list }}"
+  loop_control:
+    loop_var: ch_reload_idx

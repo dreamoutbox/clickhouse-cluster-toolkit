@@ -1,0 +1,35 @@
+---
+- name: Sync replica before row verification
+  ansible.builtin.include_role:
+    name: clickhouse_common
+    tasks_from: run_node_query.yml
+  vars:
+    query_node_index: "{{ verify_node_idx }}"
+    query_sql: "SYSTEM SYNC REPLICA {{ verify_db }}.{{ verify_table }}"
+    query_format: ""
+    query_database: ""
+    query_extra_args: []
+    query_multiline: false
+    query_no_log: false
+
+- name: Query rows on node for verification
+  ansible.builtin.include_role:
+    name: clickhouse_common
+    tasks_from: run_node_query.yml
+  vars:
+    query_node_index: "{{ verify_node_idx }}"
+    query_sql: "SELECT id, name, quantity FROM {{ verify_db }}.{{ verify_table }} ORDER BY id"
+    query_format: ""
+    query_database: ""
+    query_extra_args: []
+    query_multiline: false
+    query_no_log: false
+
+- name: Assert observed rows match expected rows
+  ansible.builtin.assert:
+    that:
+      - (ch_node_query_result.stdout | trim) == verify_expected_rows
+    fail_msg: >-
+      FAIL: {{ verify_label }}
+      Expected: {{ verify_expected_rows }}
+      Actual: {{ ch_node_query_result.stdout | trim }}

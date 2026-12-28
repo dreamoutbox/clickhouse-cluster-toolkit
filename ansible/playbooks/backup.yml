@@ -1,0 +1,50 @@
+---
+- name: Save, list, or restore ClickHouse cluster backups via S3-compatible storage
+  hosts: clickhouse_hosts
+  gather_facts: false
+  vars:
+    backup_action: list
+    backup_name: ""
+    backup_scope: all
+    backup_target: ""
+    backup_as_db: ""
+    backup_allow_non_empty: false
+    backup_drop_existing: false
+  tasks:
+    - name: Validate backup_action
+      ansible.builtin.assert:
+        that:
+          - backup_action in ['save', 'list', 'load']
+        fail_msg: "Error: Unknown backup action '{{ backup_action }}'. Expected 'save', 'list', or 'load'."
+
+    - name: Sync project files to remote host when enabled
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: sync_project.yml
+
+    - name: Load target environment configuration
+      ansible.builtin.include_role:
+        name: clickhouse_common
+
+    - name: Verify Docker Compose v2 and Python 3 prerequisites
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: check_prereqs.yml
+
+    - name: Execute backup save workflow
+      ansible.builtin.include_role:
+        name: clickhouse_backup
+        tasks_from: save.yml
+      when: backup_action == 'save'
+
+    - name: Execute backup list workflow
+      ansible.builtin.include_role:
+        name: clickhouse_backup
+        tasks_from: list.yml
+      when: backup_action == 'list'
+
+    - name: Execute backup load workflow
+      ansible.builtin.include_role:
+        name: clickhouse_backup
+        tasks_from: load.yml
+      when: backup_action == 'load'

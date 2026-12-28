@@ -1,0 +1,115 @@
+---
+- name: Scale down ClickHouse cluster by removing highest-numbered replica nodes
+  hosts: clickhouse_hosts
+  gather_facts: false
+  tasks:
+    - name: Load target environment configuration
+      ansible.builtin.include_role:
+        name: clickhouse_common
+
+    - name: Verify Docker Compose v2 and Python 3 prerequisites
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: check_prereqs.yml
+
+    - name: Resolve current persisted or default node count
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: resolve_node_count.yml
+
+    - name: Capture previous node count before updating topology
+      ansible.builtin.set_fact:
+        previous_node_count: "{{ eff_current_node_count | int }}"
+
+    - name: Validate mutually exclusive scale-down parameters
+      ansible.builtin.assert:
+        that:
+          - not (
+              (cli_target_node_count is defined and (cli_target_node_count | string | length > 0))
+              and (cli_remove_count is defined and (cli_remove_count | string | length > 0))
+            )
+        fail_msg: "Error: Cannot combine remove_count with --to."
+
+    - name: Validate cli_target_node_count when provided
+      ansible.builtin.assert:
+        that:
+          - (cli_target_node_count | string) is match('^[1-9][0-9]*$')
+        fail_msg: "Error: target node count must be a positive integer (>= 1), got '{{ cli_target_node_count }}'."
+      when: cli_target_node_count is defined and (cli_target_node_count | string | length > 0)
+
+    - name: Validate cli_remove_count when provided
+      ansible.builtin.assert:
+        that:
+          - (cli_remove_count | string) is match('^[1-9][0-9]*$')
+        fail_msg: "Error: remove_count must be a positive integer (>= 1), got '{{ cli_remove_count }}'."
+      when: cli_remove_count is defined and (cli_remove_count | string | length > 0)
+
+    - name: Compute target node count for scale-down
+      ansible.builtin.set_fact:
+        ch_scale_down_target: >-
+          {{
+            (cli_target_node_count | int)
+            if (cli_target_node_count is defined and (cli_target_node_count | string | length > 0))
+            else (
+              (previous_node_count | int) - (
+                (cli_remove_count | int)
+                if (cli_remove_count is defined and (cli_remove_count | string | length > 0))
+                else 1
+              )
+            )
+          }}
+
+    - name: Validate target node count is at least 1
+      ansible.builtin.assert:
+        that:
+          - (ch_scale_down_target | int) >= 1
+        fail_msg: >-
+          Error: Cannot scale below 1 node (requested {{ ch_scale_down_target }} from {{ previous_node_count }}).
+
+    - name: Validate target node count is less than current node count
+      ansible.builtin.assert:
+        that:
+          - (ch_scale_down_target | int) < (previous_node_count | int)
+        fail_msg: >-
+          Error: Target node count ({{ ch_scale_down_target }}) must be less than current count
+          ({{ previous_node_count }}). Use scale-out.sh to add nodes.
+
+    - name: Generate updated topology files for remaining nodes
+      ansible.builtin.include_role:
+        name: clickhouse_topology
+      vars:
+        topology_node_count: "{{ ch_scale_down_target | int }}"
+
+    - name: Reload configuration on remaining nodes before stopping removed containers
+      ansible.builtin.include_role:
+        name: clickhouse_cluster
+        tasks_from: reload_config.yml
+      vars:
+        reload_node_count: "{{ ch_scale_down_target | int }}"
+
+    - name: Stop removed containers with docker compose up --remove-orphans
+      ansible.builtin.include_role:
+        name: clickhouse_cluster
+        tasks_from: up.yml
+
+    - name: Clean up stale per-node config directories
+      ansible.builtin.include_role:
+        name: clickhouse_topology
+        tasks_from: cleanup_stale.yml
+      vars:
+        active_node_count: "{{ ch_scale_down_target | int }}"
+
+    - name: Purge Docker data volumes of removed nodes when requested
+      ansible.builtin.include_role:
+        name: clickhouse_cluster
+        tasks_from: purge_volumes.yml
+      vars:
+        purge_from_index: "{{ (ch_scale_down_target | int) + 1 }}"
+        purge_to_index: "{{ previous_node_count | int }}"
+      when: purge_volumes | default(false) | bool
+
+    - name: Print scale-down completion and Keeper cleanup reminder
+      ansible.builtin.debug:
+        msg:
+          - "Scale-down complete ({{ ch_scale_down_target }} active replica(s))."
+          - "Note: If permanently retiring ReplicatedMergeTree replicas, clean Keeper metadata with: SYSTEM DROP REPLICA '<replica_name>' FROM DATABASE <db>;"

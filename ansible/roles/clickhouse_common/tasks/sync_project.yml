@@ -1,0 +1,104 @@
+---
+- name: Sync project files to remote target host
+  when: clickhouse_sync_project | bool
+  block:
+    - name: Set local controller repository root
+      ansible.builtin.set_fact:
+        ch_local_repo_root: "{{ role_path | dirname | dirname | dirname }}"
+
+    - name: Check remote project directory
+      ansible.builtin.stat:
+        path: "{{ clickhouse_project_dir }}"
+      become: false
+      register: ch_remote_project_dir_stat
+
+    - name: Create remote project directory when absent
+      ansible.builtin.file:
+        path: "{{ clickhouse_project_dir }}"
+        state: directory
+        owner: "{{ ansible_user | default(omit) }}"
+        mode: "0755"
+      become: true
+      when: not ch_remote_project_dir_stat.stat.exists
+
+    - name: Ensure remote project subdirectories exist
+      ansible.builtin.file:
+        path: "{{ clickhouse_project_dir }}/{{ item }}"
+        state: directory
+        mode: "0755"
+      become: false
+      loop:
+        - config/keeper
+        - config/server
+        - scripts/container
+        - scripts/subs/backup
+
+    - name: Copy base compose and .env.example to remote host
+      ansible.builtin.copy:
+        src: "{{ ch_local_repo_root }}/{{ item }}"
+        dest: "{{ clickhouse_project_dir }}/{{ item }}"
+        mode: "0644"
+      become: false
+      loop:
+        - docker-compose.yml
+        - .env.example
+        - config/server/common.xml
+
+    - name: Copy keeper configuration files to remote host
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ clickhouse_project_dir }}/config/keeper/{{ item | basename }}"
+        mode: "0644"
+      become: false
+      loop: "{{ query('ansible.builtin.fileglob', ch_local_repo_root ~ '/config/keeper/*.xml') }}"
+      loop_control:
+        label: "{{ item | basename }}"
+
+    - name: Copy container healthcheck scripts to remote host
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ clickhouse_project_dir }}/scripts/container/{{ item | basename }}"
+        mode: "0755"
+      become: false
+      loop: "{{ query('ansible.builtin.fileglob', ch_local_repo_root ~ '/scripts/container/*.sh') }}"
+      loop_control:
+        label: "{{ item | basename }}"
+
+    - name: Copy S3 backup Python helpers to remote host
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ clickhouse_project_dir }}/scripts/subs/backup/{{ item | basename }}"
+        mode: "0755"
+      become: false
+      loop: "{{ query('ansible.builtin.fileglob', ch_local_repo_root ~ '/scripts/subs/backup/s3_*.py') }}"
+      loop_control:
+        label: "{{ item | basename }}"
+
+    - name: Check whether remote .env exists
+      ansible.builtin.stat:
+        path: "{{ clickhouse_project_dir }}/.env"
+      become: false
+      register: ch_remote_env_stat
+      when: clickhouse_seed_env_if_missing | bool
+
+    - name: Check whether local .env exists on controller
+      ansible.builtin.stat:
+        path: "{{ ch_local_repo_root }}/.env"
+      delegate_to: localhost
+      become: false
+      vars:
+        ansible_remote_tmp: "{{ lookup('env', 'ANSIBLE_LOCAL_TEMP') | default('/tmp/clickhouse-ansible-' ~ (lookup('env', 'USER') | default('user', true)) ~ '/tmp', true) }}"
+      register: ch_local_env_stat
+      when:
+        - clickhouse_seed_env_if_missing | bool
+        - not ch_remote_env_stat.stat.exists
+
+    - name: Seed remote .env when missing
+      ansible.builtin.copy:
+        src: "{{ (ch_local_repo_root ~ '/.env') if (ch_local_env_stat.stat.exists | default(false)) else (ch_local_repo_root ~ '/.env.example') }}"
+        dest: "{{ clickhouse_project_dir }}/.env"
+        mode: "0600"
+      become: false
+      when:
+        - clickhouse_seed_env_if_missing | bool
+        - not ch_remote_env_stat.stat.exists

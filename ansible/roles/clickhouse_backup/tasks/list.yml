@@ -1,0 +1,67 @@
+---
+- name: Resolve S3 backup configuration
+  ansible.builtin.include_tasks: resolve_s3.yml
+
+- name: List backups in S3 bucket
+  block:
+    - name: Run s3_list_backups.py
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -B
+          - "{{ clickhouse_project_dir }}/scripts/subs/backup/s3_list_backups.py"
+          - --endpoint
+          - "{{ s3_host_endpoint }}"
+          - --bucket
+          - "{{ s3_bucket }}"
+          - --prefix
+          - "{{ s3_prefix }}"
+          - --region
+          - "{{ s3_region }}"
+          - --url-style
+          - "{{ s3_url_style }}"
+      environment:
+        S3_EFFECTIVE_ACCESS_KEY: "{{ s3_access_key }}"
+        S3_EFFECTIVE_SECRET_KEY: "{{ s3_secret_key }}"
+      no_log: true
+      changed_when: false
+      register: ch_list_backups_result
+  rescue:
+    - name: Fail with redacted S3 list error
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: redact_and_fail.yml
+      vars:
+        redact_failed_result: "{{ ansible_failed_result }}"
+        redact_default_msg: "s3_list_backups.py failed"
+
+- name: Format backup list output
+  ansible.builtin.set_fact:
+    ch_backup_list_output: >-
+      {{
+        'Listing backups in s3://' ~ s3_bucket
+        ~ (('/' ~ s3_prefix) if (s3_prefix | length > 0) else '')
+        ~ ' (endpoint: ' ~ s3_host_endpoint ~ ')...' ~ _nl
+        ~ (ch_list_backups_result.stdout | default(''))
+      }}
+  vars:
+    _nl: "\n"
+
+- name: Write backup list output to result_output_file on controller
+  ansible.builtin.copy:
+    content: "{{ ch_backup_list_output ~ _nl }}"
+    dest: "{{ result_output_file }}"
+    mode: "0600"
+  vars:
+    _nl: "\n"
+    ansible_remote_tmp: "{{ lookup('env', 'ANSIBLE_LOCAL_TEMP') | default('/tmp/clickhouse-ansible-' ~ (lookup('env', 'USER') | default('user', true)) ~ '/tmp', true) }}"
+  delegate_to: localhost
+  become: false
+  when:
+    - result_output_file is defined
+    - result_output_file | string | length > 0
+
+- name: Display backup list output when result_output_file is not set
+  ansible.builtin.debug:
+    var: ch_backup_list_output.splitlines()
+  when: result_output_file is not defined or (result_output_file | string | length == 0)

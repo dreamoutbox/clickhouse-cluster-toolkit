@@ -1,0 +1,32 @@
+---
+- name: Validate active_node_count for stale config cleanup
+  ansible.builtin.assert:
+    that:
+      - active_node_count is defined
+      - (active_node_count | string) is match('^[1-9][0-9]*$')
+    fail_msg: "active_node_count must be a positive integer (>= 1), got '{{ active_node_count | default('') }}'."
+
+- name: Check whether generated/config directory exists
+  ansible.builtin.stat:
+    path: "{{ clickhouse_project_dir }}/generated/config"
+  register: ch_generated_config_stat
+
+- name: Find generated node-* config directories
+  ansible.builtin.find:
+    paths: "{{ clickhouse_project_dir }}/generated/config"
+    file_type: directory
+    patterns: "^node-[0-9]+$"
+    use_regex: true
+  register: ch_node_config_dirs
+  when: ch_generated_config_stat.stat.exists
+
+- name: Remove stale per-node config directories above active_node_count
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ ch_node_config_dirs.files | default([]) }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  when:
+    - ch_generated_config_stat.stat.exists
+    - (item.path | basename | regex_replace('^node-', '') | int) > (active_node_count | int)

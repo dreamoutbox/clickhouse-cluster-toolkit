@@ -1,0 +1,38 @@
+---
+- name: Prepare sorted secret list (escaped and raw, longest first) and raw failure message
+  ansible.builtin.set_fact:
+    ch_redacted_msg: >-
+      {{
+        (redact_failed_result.msg | default(redact_default_msg | default('Command failed')))
+        ~ ((_nl ~ 'stderr: ' ~ redact_failed_result.stderr) if (redact_failed_result.stderr | default('') | length > 0) else '')
+        ~ ((_nl ~ 'stdout: ' ~ redact_failed_result.stdout) if (redact_failed_result.stdout | default('') | length > 0) else '')
+      }}
+    ch_redaction_secrets: >-
+      {{
+        (_non_empty | map('length') | zip(_non_empty) | sort(attribute=0, reverse=true) | map(attribute=1) | list)
+        if (_non_empty | length > 0)
+        else []
+      }}
+  vars:
+    _nl: "\n"
+    _bs: "\\"
+    _sq: "'"
+    _candidates:
+      - "{{ (eff_clickhouse_password | default('')) | replace(_bs, _bs ~ _bs) | replace(_sq, _bs ~ _sq) }}"
+      - "{{ eff_clickhouse_password | default('') }}"
+      - "{{ (s3_access_key | default('')) | replace(_bs, _bs ~ _bs) | replace(_sq, _bs ~ _sq) }}"
+      - "{{ s3_access_key | default('') }}"
+      - "{{ (s3_secret_key | default('')) | replace(_bs, _bs ~ _bs) | replace(_sq, _bs ~ _sq) }}"
+      - "{{ s3_secret_key | default('') }}"
+    _non_empty: "{{ _candidates | select('truthy') | unique | list }}"
+  no_log: true
+
+- name: Redact secrets longest-first from failure output
+  ansible.builtin.set_fact:
+    ch_redacted_msg: "{{ ch_redacted_msg | replace(item, '***REDACTED***') }}"
+  loop: "{{ ch_redaction_secrets }}"
+  no_log: true
+
+- name: Fail with redacted error details
+  ansible.builtin.fail:
+    msg: "{{ ch_redacted_msg }}"

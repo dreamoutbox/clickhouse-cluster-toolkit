@@ -1,0 +1,29 @@
+---
+- name: Check target generated/.node-count file
+  ansible.builtin.stat:
+    path: "{{ clickhouse_project_dir }}/generated/.node-count"
+  register: ch_node_count_stat
+
+- name: Read target generated/.node-count file when present
+  ansible.builtin.slurp:
+    src: "{{ clickhouse_project_dir }}/generated/.node-count"
+  register: ch_node_count_slurp
+  when: ch_node_count_stat.stat.exists
+
+- name: Validate persisted node count when .node-count exists
+  ansible.builtin.assert:
+    that:
+      - (ch_node_count_slurp.content | b64decode | trim) is match('^[1-9][0-9]*$')
+    fail_msg: >-
+      Persisted node count in {{ clickhouse_project_dir }}/generated/.node-count
+      must be a positive integer (>= 1), got '{{ ch_node_count_slurp.content | b64decode | trim }}'.
+  when: ch_node_count_stat.stat.exists
+
+- name: Set effective current node count
+  ansible.builtin.set_fact:
+    eff_current_node_count: >-
+      {{
+        ((ch_node_count_slurp.content | b64decode | trim) | int)
+        if ch_node_count_stat.stat.exists
+        else (eff_default_node_count | int)
+      }}

@@ -1,0 +1,43 @@
+---
+- name: Validate volume purge range
+  ansible.builtin.assert:
+    that:
+      - purge_from_index is defined
+      - purge_to_index is defined
+      - (purge_from_index | string) is match('^[1-9][0-9]*$')
+      - (purge_to_index | string) is match('^[1-9][0-9]*$')
+      - (purge_from_index | int) <= (purge_to_index | int)
+    fail_msg: >-
+      Invalid purge range: purge_from_index={{ purge_from_index | default('') }},
+      purge_to_index={{ purge_to_index | default('') }}.
+
+- name: Inspect removed node Docker volumes
+  ansible.builtin.command:
+    argv:
+      - docker
+      - volume
+      - inspect
+      - "{{ eff_compose_project_name }}_clickhouse_node_{{ ch_purge_idx }}_data"
+  environment: "{{ clickhouse_compose_env }}"
+  become: "{{ clickhouse_docker_become | bool }}"
+  changed_when: false
+  failed_when: false
+  register: ch_purge_inspect_results
+  loop: "{{ range(purge_from_index | int, (purge_to_index | int) + 1) | list }}"
+  loop_control:
+    loop_var: ch_purge_idx
+
+- name: Remove existing Docker volumes for scaled-down nodes
+  ansible.builtin.command:
+    argv:
+      - docker
+      - volume
+      - rm
+      - "{{ eff_compose_project_name }}_clickhouse_node_{{ item.ch_purge_idx }}_data"
+  environment: "{{ clickhouse_compose_env }}"
+  become: "{{ clickhouse_docker_become | bool }}"
+  changed_when: true
+  loop: "{{ ch_purge_inspect_results.results }}"
+  loop_control:
+    label: "{{ eff_compose_project_name }}_clickhouse_node_{{ item.ch_purge_idx }}_data"
+  when: item.rc == 0

@@ -1,0 +1,16 @@
+<clickhouse>
+    <remote_servers>
+        <{{ eff_cluster_name }}>
+            <secret from_env="CLICKHOUSE_CLUSTER_SECRET"/>
+            <shard>
+                <internal_replication>true</internal_replication>
+{% for idx in range(1, (topology_node_count | int) + 1) %}
+                <replica>
+                    <host>clickhouse-node-{{ idx }}</host>
+                    <port>9000</port>
+                </replica>
+{% endfor %}
+            </shard>
+        </{{ eff_cluster_name }}>
+    </remote_servers>
+</clickhouse>

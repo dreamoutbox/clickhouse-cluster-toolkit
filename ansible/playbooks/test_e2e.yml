@@ -1,0 +1,28 @@
+---
+- name: Run full 6-stage ClickHouse cluster E2E lifecycle test suite
+  hosts: clickhouse_hosts
+  gather_facts: false
+  tasks:
+    - name: Sync project files to remote host when enabled
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: sync_project.yml
+
+    - name: Load target environment configuration
+      ansible.builtin.include_role:
+        name: clickhouse_common
+
+    - name: Verify Docker Compose v2 and Python 3 prerequisites
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: check_prereqs.yml
+
+    - name: Resolve current persisted or default node count
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: resolve_node_count.yml
+
+    - name: Execute 6-stage E2E test suite
+      ansible.builtin.include_role:
+        name: clickhouse_test
+        tasks_from: e2e.yml

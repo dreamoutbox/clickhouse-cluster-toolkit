@@ -1,0 +1,8 @@
+clickhouse_target_env: vps
+clickhouse_is_remote: true
+clickhouse_project_dir: "{{ lookup('env', 'VPS_PROJECT_DIR') | default('/opt/clickhouse-cluster', true) }}"
+clickhouse_public_host: "{{ ansible_host | default(inventory_hostname) }}"
+clickhouse_sync_project: true
+clickhouse_docker_become: "{{ (lookup('env', 'VPS_DOCKER_BECOME') | default('false', true)) | bool }}"
+clickhouse_sync_local_env: false
+clickhouse_seed_env_if_missing: true

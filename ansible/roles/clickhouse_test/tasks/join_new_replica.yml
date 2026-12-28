@@ -1,0 +1,35 @@
+---
+- name: Create database on newly added replica
+  ansible.builtin.include_role:
+    name: clickhouse_common
+    tasks_from: run_node_query.yml
+  vars:
+    query_node_index: "{{ join_node_idx }}"
+    query_sql: "CREATE DATABASE IF NOT EXISTS {{ join_db }}"
+    query_format: ""
+    query_database: ""
+    query_extra_args: []
+    query_multiline: false
+    query_no_log: false
+
+- name: Create replicated table on newly added replica
+  ansible.builtin.include_role:
+    name: clickhouse_common
+    tasks_from: run_node_query.yml
+  vars:
+    query_node_index: "{{ join_node_idx }}"
+    query_sql: "CREATE TABLE IF NOT EXISTS {{ join_db }}.{{ join_table }} (id UInt64, name String, quantity UInt32) ENGINE = ReplicatedMergeTree ORDER BY id"
+    query_format: ""
+    query_database: ""
+    query_extra_args: []
+    query_multiline: false
+    query_no_log: false
+
+- name: Verify existing replicated rows on newly added replica
+  ansible.builtin.include_tasks: verify_node_rows.yml
+  vars:
+    verify_node_idx: "{{ join_node_idx }}"
+    verify_db: "{{ join_db }}"
+    verify_table: "{{ join_table }}"
+    verify_expected_rows: "{{ join_expected_rows }}"
+    verify_label: "Existing data replicated to new clickhouse-node-{{ join_node_idx }}"

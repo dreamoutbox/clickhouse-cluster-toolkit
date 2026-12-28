@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Runs an end-to-end CRUD and cross-node replication test against the running ClickHouse cluster.
-# Creates an isolated test database, verifies CREATE, READ, UPDATE, and DELETE across every node,
-# and cleans up automatically on exit unless --keep is specified.
+# Runs an end-to-end CRUD and cross-node replication test against the running ClickHouse cluster
+# via the Ansible test playbook. Cleans up automatically unless --keep is specified.
 #
 # Usage:
 #   ./scripts/test.sh [--keep] [--db <database_name>]
@@ -16,19 +15,19 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+# shellcheck source=./shared/capture_env_overrides.sh
+source "${PROJECT_ROOT}/scripts/shared/capture_env_overrides.sh"
 # shellcheck source=./shared/load_env.sh
 source "${PROJECT_ROOT}/scripts/shared/load_env.sh"
-# shellcheck source=./shared/get_node_count.sh
-source "${PROJECT_ROOT}/scripts/shared/get_node_count.sh"
-# shellcheck source=./shared/validate_positive_int.sh
-source "${PROJECT_ROOT}/scripts/shared/validate_positive_int.sh"
-# shellcheck source=./shared/log_info.sh
-source "${PROJECT_ROOT}/scripts/shared/log_info.sh"
+# shellcheck source=./shared/validate_sql_identifier.sh
+source "${PROJECT_ROOT}/scripts/shared/validate_sql_identifier.sh"
+# shellcheck source=./shared/run_playbook.sh
+source "${PROJECT_ROOT}/scripts/shared/run_playbook.sh"
 
+capture_env_overrides
 load_env "${PROJECT_ROOT}"
 
 readonly DEFAULT_TEST_DB="ch_cluster_crud_test"
-readonly TEST_TABLE="items"
 
 test_db="${DEFAULT_TEST_DB}"
 keep_schema="false"
@@ -40,7 +39,11 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --db)
-      test_db="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --db requires a value." >&2
+        exit 1
+      fi
+      test_db="$2"
       shift 2
       ;;
     -h|--help)
@@ -54,30 +57,21 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ ! "${test_db}" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
-  echo "Error: --db must be a valid SQL identifier, got '${test_db}'." >&2
-  exit 1
-fi
+validate_sql_identifier "${test_db}" "--db"
 
-node_count="$(get_node_count "${PROJECT_ROOT}")"
-validate_positive_int "${node_count}" "current node count"
+base_tmp="${TMPDIR:-/tmp}"
+base_tmp="${base_tmp%/}"
+vars_file="$(mktemp "${base_tmp}/ch-vars.XXXXXX")"
+trap 'rm -f "${vars_file:-}"' EXIT
 
-cleanup_on_exit() {
-  local exit_code=$?
-  if [[ "${keep_schema}" == "false" ]]; then
-    "${PROJECT_ROOT}/scripts/subs/test/cleanup_test_schema.sh" "${test_db}" || true
-  else
-    log_info "Keeping test database '${test_db}' (--keep specified)."
-  fi
-  exit "${exit_code}"
-}
+json_args=(
+  --output "${vars_file}"
+  --var "test_db=${test_db}"
+  --bool-var "test_keep=${keep_schema}"
+)
+for kv in ${CAPTURED_ENV_OVERRIDES[@]+"${CAPTURED_ENV_OVERRIDES[@]}"}; do
+  json_args+=(--env-override "${kv}")
+done
 
-trap cleanup_on_exit EXIT
-
-log_info "Running CRUD replication test on cluster '${CLUSTER_NAME}' (${node_count} replica(s))..."
-"${PROJECT_ROOT}/scripts/subs/test/setup_test_schema.sh" "${node_count}" "${test_db}" "${TEST_TABLE}"
-"${PROJECT_ROOT}/scripts/subs/test/test_create_read.sh" "${node_count}" "${test_db}" "${TEST_TABLE}"
-"${PROJECT_ROOT}/scripts/subs/test/test_update.sh" "${node_count}" "${test_db}" "${TEST_TABLE}"
-"${PROJECT_ROOT}/scripts/subs/test/test_delete.sh" "${node_count}" "${test_db}" "${TEST_TABLE}"
-
-log_info "All CRUD replication checks passed across ${node_count} node(s)."
+python3 -B "${PROJECT_ROOT}/scripts/shared/write_vars_json.py" "${json_args[@]}"
+run_playbook "${PROJECT_ROOT}" "ansible/playbooks/test.yml" -e "@${vars_file}"

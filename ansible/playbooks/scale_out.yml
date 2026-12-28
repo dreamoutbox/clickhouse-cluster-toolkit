@@ -1,0 +1,96 @@
+---
+- name: Scale out ClickHouse cluster by adding replica nodes
+  hosts: clickhouse_hosts
+  gather_facts: false
+  tasks:
+    - name: Sync project files to remote host when enabled
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: sync_project.yml
+
+    - name: Load target environment configuration
+      ansible.builtin.include_role:
+        name: clickhouse_common
+
+    - name: Verify Docker Compose v2 and Python 3 prerequisites
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: check_prereqs.yml
+
+    - name: Resolve current persisted or default node count
+      ansible.builtin.include_role:
+        name: clickhouse_common
+        tasks_from: resolve_node_count.yml
+
+    - name: Validate mutually exclusive scale-out parameters
+      ansible.builtin.assert:
+        that:
+          - not (
+              (cli_target_node_count is defined and (cli_target_node_count | string | length > 0))
+              and (cli_add_count is defined and (cli_add_count | string | length > 0))
+            )
+        fail_msg: "Error: Cannot combine add_count with --to."
+
+    - name: Validate cli_target_node_count when provided
+      ansible.builtin.assert:
+        that:
+          - (cli_target_node_count | string) is match('^[1-9][0-9]*$')
+        fail_msg: "Error: target node count must be a positive integer (>= 1), got '{{ cli_target_node_count }}'."
+      when: cli_target_node_count is defined and (cli_target_node_count | string | length > 0)
+
+    - name: Validate cli_add_count when provided
+      ansible.builtin.assert:
+        that:
+          - (cli_add_count | string) is match('^[1-9][0-9]*$')
+        fail_msg: "Error: add_count must be a positive integer (>= 1), got '{{ cli_add_count }}'."
+      when: cli_add_count is defined and (cli_add_count | string | length > 0)
+
+    - name: Compute previous and target node counts for scale-out
+      ansible.builtin.set_fact:
+        ch_scale_out_previous: "{{ eff_current_node_count | int }}"
+        ch_scale_out_target: >-
+          {{
+            (cli_target_node_count | int)
+            if (cli_target_node_count is defined and (cli_target_node_count | string | length > 0))
+            else (
+              (eff_current_node_count | int) + (
+                (cli_add_count | int)
+                if (cli_add_count is defined and (cli_add_count | string | length > 0))
+                else 1
+              )
+            )
+          }}
+
+    - name: Verify target node count exceeds current node count
+      ansible.builtin.assert:
+        that:
+          - (ch_scale_out_target | int) > (ch_scale_out_previous | int)
+        fail_msg: >-
+          Error: Target node count ({{ ch_scale_out_target }}) must be greater than current count
+          ({{ ch_scale_out_previous }}). Use scale-down.sh to reduce nodes.
+
+    - name: Generate updated topology files for target node count
+      ansible.builtin.include_role:
+        name: clickhouse_topology
+      vars:
+        topology_node_count: "{{ ch_scale_out_target | int }}"
+
+    - name: Bring up newly added ClickHouse node(s) without restarting existing nodes
+      ansible.builtin.include_role:
+        name: clickhouse_cluster
+        tasks_from: up.yml
+
+    - name: Reload ClickHouse configuration across all active nodes
+      ansible.builtin.include_role:
+        name: clickhouse_cluster
+        tasks_from: reload_config.yml
+      vars:
+        reload_node_count: "{{ ch_scale_out_target | int }}"
+
+    - name: Print newly added replica endpoints
+      ansible.builtin.debug:
+        msg: >-
+          Scale-out complete ({{ ch_scale_out_target }} total replicas).
+          Added clickhouse-node-{{ (ch_scale_out_previous | int) + 1 }}..{{ ch_scale_out_target }} on {{ clickhouse_public_host }}
+          (HTTP {{ (eff_http_port_base | int) + (ch_scale_out_previous | int) }}..{{ (eff_http_port_base | int) + (ch_scale_out_target | int) - 1 }},
+          Native {{ (eff_native_port_base | int) + (ch_scale_out_previous | int) }}..{{ (eff_native_port_base | int) + (ch_scale_out_target | int) - 1 }}).

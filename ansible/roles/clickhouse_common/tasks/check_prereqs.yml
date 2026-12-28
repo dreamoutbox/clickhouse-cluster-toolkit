@@ -1,0 +1,35 @@
+---
+- name: Check Docker Compose v2 availability on target host
+  ansible.builtin.command:
+    argv:
+      - docker
+      - compose
+      - version
+  become: "{{ clickhouse_docker_become | bool }}"
+  changed_when: false
+  failed_when: false
+  register: ch_docker_compose_check
+
+- name: Fail with guidance if Docker Compose v2 is missing
+  ansible.builtin.fail:
+    msg: >-
+      Docker Compose v2 is not available on target host
+      (rc={{ ch_docker_compose_check.rc | default(1) }}).
+      Run bootstrap_vps.yml or install Docker Engine + Compose v2.
+  when: ch_docker_compose_check.rc != 0
+
+- name: Check python3 availability on target host
+  ansible.builtin.command:
+    argv:
+      - python3
+      - --version
+  changed_when: false
+  failed_when: false
+  register: ch_python3_check
+
+- name: Fail with guidance if python3 is missing
+  ansible.builtin.fail:
+    msg: >-
+      python3 is not available on target host.
+      Run bootstrap_vps.yml or install Python 3.
+  when: ch_python3_check.rc != 0

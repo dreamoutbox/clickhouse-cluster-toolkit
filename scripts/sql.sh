@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Opens an interactive ClickHouse SQL console (clickhouse-client) inside a cluster node,
 # similar to psql. Supports multi-line queries, node/database selection, one-off queries,
-# and piped SQL input from stdin.
+# and piped SQL input from stdin across both local and remote VPS targets via Ansible.
 #
 # Usage:
 #   ./scripts/sql.sh [options] [-- <extra clickhouse-client args>]
@@ -17,21 +17,28 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+# shellcheck source=./shared/capture_env_overrides.sh
+source "${PROJECT_ROOT}/scripts/shared/capture_env_overrides.sh"
 # shellcheck source=./shared/load_env.sh
 source "${PROJECT_ROOT}/scripts/shared/load_env.sh"
-# shellcheck source=./shared/run_compose.sh
-source "${PROJECT_ROOT}/scripts/shared/run_compose.sh"
-# shellcheck source=./shared/get_node_count.sh
-source "${PROJECT_ROOT}/scripts/shared/get_node_count.sh"
 # shellcheck source=./shared/validate_positive_int.sh
 source "${PROJECT_ROOT}/scripts/shared/validate_positive_int.sh"
 # shellcheck source=./shared/validate_sql_identifier.sh
 source "${PROJECT_ROOT}/scripts/shared/validate_sql_identifier.sh"
+# shellcheck source=./shared/run_playbook_captured.sh
+source "${PROJECT_ROOT}/scripts/shared/run_playbook_captured.sh"
 
+caller_has_db="false"
+if [[ -v CLICKHOUSE_DB ]]; then
+  caller_has_db="true"
+fi
+
+capture_env_overrides
 load_env "${PROJECT_ROOT}"
 
 node_index="1"
 database="${CLICKHOUSE_DB}"
+db_set="false"
 inline_query=""
 extra_args=()
 
@@ -50,15 +57,28 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -n|--node)
-      node_index="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      node_index="$2"
       shift 2
       ;;
     -d|--db)
-      database="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      database="$2"
+      db_set="true"
       shift 2
       ;;
     -q|--query)
-      inline_query="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      inline_query="$2"
       shift 2
       ;;
     -h|--help)
@@ -81,36 +101,126 @@ done
 validate_positive_int "${node_index}" "--node"
 validate_sql_identifier "${database}" "--db"
 
-node_count="$(get_node_count "${PROJECT_ROOT}")"
-if ((node_index > node_count)); then
-  echo "Error: --node ${node_index} exceeds configured replica count (${node_count})." >&2
+base_tmp="${TMPDIR:-/tmp}"
+base_tmp="${base_tmp%/}"
+vars_file="$(mktemp "${base_tmp}/ch-vars.XXXXXX")"
+descriptor_file=""
+trap 'rm -f "${vars_file:-}" "${descriptor_file:-}"' EXIT
+
+json_args=(
+  --output "${vars_file}"
+  --int-var "sql_node_index=${node_index}"
+  --empty-list sql_extra_args
+)
+if [[ "${db_set}" == "true" || "${caller_has_db}" == "true" ]]; then
+  json_args+=(--var "sql_database=${database}")
+fi
+for arg in ${extra_args[@]+"${extra_args[@]}"}; do
+  json_args+=(--list-item "sql_extra_args=${arg}")
+done
+for kv in ${CAPTURED_ENV_OVERRIDES[@]+"${CAPTURED_ENV_OVERRIDES[@]}"}; do
+  json_args+=(--env-override "${kv}")
+done
+
+if [[ -n "${inline_query}" ]]; then
+  json_args+=(
+    --var "clickhouse_sql_mode=query"
+    --var "sql_query=${inline_query}"
+  )
+  python3 -B "${PROJECT_ROOT}/scripts/shared/write_vars_json.py" "${json_args[@]}"
+  run_playbook_captured "${PROJECT_ROOT}" "ansible/playbooks/sql.yml" -e "@${vars_file}"
+  exit $?
+fi
+
+json_args+=(--var "clickhouse_sql_mode=resolve")
+python3 -B "${PROJECT_ROOT}/scripts/shared/write_vars_json.py" "${json_args[@]}"
+
+descriptor_file="$(mktemp "${base_tmp}/ch-sql-desc.XXXXXX")"
+chmod 0600 "${descriptor_file}"
+
+rc=0
+run_playbook_captured "${PROJECT_ROOT}" "ansible/playbooks/sql.yml" -e "@${vars_file}" < /dev/null > "${descriptor_file}" || rc=$?
+if ((rc != 0)); then
+  exit "${rc}"
+fi
+
+mapfile -d '' -t sql_fields < <(python3 -B "${PROJECT_ROOT}/scripts/shared/read_sql_descriptor.py" "${descriptor_file}")
+if ((${#sql_fields[@]} < 12)); then
+  echo "Error: Invalid SQL connection descriptor returned by Ansible." >&2
   exit 1
 fi
 
-service_name="clickhouse-node-${node_index}"
-client_args=(
-  --user "${CLICKHOUSE_USER}"
-  --database "${database}"
-  --multiline
+is_remote="${sql_fields[0]}"
+desc_host="${sql_fields[1]}"
+desc_port="${sql_fields[2]}"
+desc_ssh_user="${sql_fields[3]}"
+desc_ssh_key="${sql_fields[4]}"
+desc_project_dir="${sql_fields[5]}"
+desc_compose_project_name="${sql_fields[6]}"
+desc_user="${sql_fields[7]}"
+desc_password="${sql_fields[8]}"
+has_nodes_compose="${sql_fields[9]}"
+docker_become="${sql_fields[10]}"
+desc_db="${sql_fields[11]}"
+
+compose_cmd=()
+if [[ "${docker_become}" == "true" ]]; then
+  compose_cmd+=(sudo)
+fi
+compose_cmd+=(
+  docker compose
+  --project-directory "${desc_project_dir}"
+  -p "${desc_compose_project_name}"
+  -f docker-compose.yml
 )
-
-if [[ -n "${CLICKHOUSE_PASSWORD}" ]]; then
-  client_args+=(--password "${CLICKHOUSE_PASSWORD}")
+if [[ "${has_nodes_compose}" == "true" ]]; then
+  compose_cmd+=(-f generated/docker-compose.nodes.yml)
 fi
-
-if [[ -n "${inline_query}" ]]; then
-  client_args+=(--query "${inline_query}")
+compose_cmd+=(exec)
+if [[ ! -t 0 ]]; then
+  compose_cmd+=(-T)
 fi
-
+compose_cmd+=(
+  "clickhouse-node-${node_index}"
+  clickhouse-client
+  --user "${desc_user}"
+)
+if [[ -n "${desc_db}" ]]; then
+  compose_cmd+=(--database "${desc_db}")
+fi
+compose_cmd+=(--multiline)
+if [[ -n "${desc_password}" ]]; then
+  compose_cmd+=(--password "${desc_password}")
+fi
 if ((${#extra_args[@]} > 0)); then
-  client_args+=("${extra_args[@]}")
+  compose_cmd+=("${extra_args[@]}")
 fi
 
-exec_args=()
-# Disable pseudo-TTY when running a one-off query or receiving piped stdin.
-if [[ -n "${inline_query}" ]] || [[ ! -t 0 ]]; then
-  exec_args+=(-T)
+# Clean up temp files explicitly because exec replaces this shell process (EXIT trap will not run).
+rm -f "${vars_file}" "${descriptor_file}"
+
+if [[ "${is_remote}" == "false" ]]; then
+  exec "${compose_cmd[@]}"
 fi
 
-run_compose "${PROJECT_ROOT}" exec ${exec_args[@]+"${exec_args[@]}"} \
-  "${service_name}" clickhouse-client "${client_args[@]}"
+ssh_cmd=(ssh)
+if [[ -t 0 && -t 1 ]]; then
+  ssh_cmd+=(-t)
+fi
+if [[ -n "${desc_port}" ]]; then
+  ssh_cmd+=(-p "${desc_port}")
+fi
+if [[ -n "${desc_ssh_key}" ]]; then
+  ssh_cmd+=(-i "${desc_ssh_key}")
+fi
+if ((${#sql_fields[@]} > 12)); then
+  ssh_cmd+=("${sql_fields[@]:12}")
+fi
+
+ssh_target="${desc_host}"
+if [[ -n "${desc_ssh_user}" ]]; then
+  ssh_target="${desc_ssh_user}@${desc_host}"
+fi
+
+printf -v remote_cmd '%q ' "${compose_cmd[@]}"
+exec "${ssh_cmd[@]}" "${ssh_target}" "${remote_cmd}"

@@ -1,0 +1,43 @@
+services:
+{% for idx in range(1, (topology_node_count | int) + 1) %}
+  clickhouse-node-{{ idx }}:
+    image: ${CLICKHOUSE_IMAGE:-clickhouse/clickhouse-server:24.8}
+    hostname: clickhouse-node-{{ idx }}
+    ports:
+      - "{{ (eff_http_port_base | int) + idx - 1 }}:8123"
+      - "{{ (eff_native_port_base | int) + idx - 1 }}:9000"
+    environment:
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-default}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+      CLICKHOUSE_CLUSTER_SECRET: ${CLICKHOUSE_CLUSTER_SECRET:-ch_cluster_local_secret}
+    volumes:
+      - clickhouse_node_{{ idx }}_data:/var/lib/clickhouse
+      - ./generated/config/node-{{ idx }}:/etc/clickhouse-server/config.d:ro
+      - ./scripts/container/server-healthcheck.sh:/usr/local/bin/server-healthcheck.sh:ro
+    depends_on:
+      clickhouse-keeper-1:
+        condition: service_healthy
+      clickhouse-keeper-2:
+        condition: service_healthy
+      clickhouse-keeper-3:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/server-healthcheck.sh"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 15s
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    networks:
+      - clickhouse_net
+
+{% endfor %}
+volumes:
+{% for idx in range(1, (topology_node_count | int) + 1) %}
+  clickhouse_node_{{ idx }}_data:
+{% endfor %}

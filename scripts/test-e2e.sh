@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
-# Runs the full end-to-end ClickHouse cluster verification pipeline:
+# Runs the full 6-stage end-to-end ClickHouse cluster verification pipeline via Ansible:
 #   1. CRUD + replication test across all initial nodes
 #   2. Scale up (+N nodes) and verify replication to/from newly added nodes
 #   3. Scale down back to initial node count and verify live replication
 #   4. Save database backup to S3 (defaults to local RustFS)
 #   5. List backups in S3 and verify the new backup is present
 #   6. Drop database, restore from S3 backup, and verify data on every node
-#
-# Cleans up the temporary test database and restores initial node count on exit
-# unless --keep is specified.
 #
 # Usage:
 #   ./scripts/test-e2e.sh [options]
@@ -17,37 +14,44 @@
 #   ./scripts/test-e2e.sh
 #   ./scripts/test-e2e.sh --scale-by 2
 #   ./scripts/test-e2e.sh --keep --db my_e2e_db --backup-name my-e2e-snap
-#   ./scripts/test-e2e.sh --endpoint https://s3.example.com --bucket ch-backups \
-#     --access-key AKIA... --secret-key ...
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+# shellcheck source=./shared/capture_env_overrides.sh
+source "${PROJECT_ROOT}/scripts/shared/capture_env_overrides.sh"
 # shellcheck source=./shared/load_env.sh
 source "${PROJECT_ROOT}/scripts/shared/load_env.sh"
-# shellcheck source=./shared/get_node_count.sh
-source "${PROJECT_ROOT}/scripts/shared/get_node_count.sh"
 # shellcheck source=./shared/validate_positive_int.sh
 source "${PROJECT_ROOT}/scripts/shared/validate_positive_int.sh"
 # shellcheck source=./shared/validate_sql_identifier.sh
 source "${PROJECT_ROOT}/scripts/shared/validate_sql_identifier.sh"
 # shellcheck source=./shared/validate_backup_name.sh
 source "${PROJECT_ROOT}/scripts/shared/validate_backup_name.sh"
-# shellcheck source=./shared/log_info.sh
-source "${PROJECT_ROOT}/scripts/shared/log_info.sh"
+# shellcheck source=./shared/resolve_s3_config.sh
+source "${PROJECT_ROOT}/scripts/shared/resolve_s3_config.sh"
+# shellcheck source=./shared/run_playbook.sh
+source "${PROJECT_ROOT}/scripts/shared/run_playbook.sh"
 
+capture_env_overrides
 load_env "${PROJECT_ROOT}"
 
 readonly DEFAULT_E2E_DB="ch_cluster_e2e_test"
-readonly TEST_TABLE="items"
 
 test_db="${DEFAULT_E2E_DB}"
 backup_name="e2e-$(date -u +%Y%m%dT%H%M%SZ)"
 scale_by="1"
 keep_schema="false"
-s3_args=()
+
+opt_endpoint=""
+opt_bucket=""
+opt_prefix=""
+opt_region=""
+opt_access_key=""
+opt_secret_key=""
+opt_url_style=""
 
 print_usage() {
   cat <<EOF
@@ -59,7 +63,7 @@ Options:
   --scale-by <N>          Number of nodes to add during scale-up (default: 1)
   --keep                  Keep the test database after the test finishes
 
-Optional S3 overrides (forwarded to backup.sh; defaults to local compose RustFS):
+Optional S3 overrides (forwarded to backup role; defaults to local compose RustFS):
   --endpoint <url>
   --bucket <name>
   --prefix <path>
@@ -74,23 +78,87 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --db)
-      test_db="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      test_db="$2"
       shift 2
       ;;
     --backup-name)
-      backup_name="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      backup_name="$2"
       shift 2
       ;;
     --scale-by)
-      scale_by="${2:-}"
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      scale_by="$2"
       shift 2
       ;;
     --keep)
       keep_schema="true"
       shift
       ;;
-    --endpoint|--bucket|--prefix|--region|--access-key|--secret-key|--url-style)
-      s3_args+=("$1" "${2:-}")
+    --endpoint)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      opt_endpoint="$2"
+      shift 2
+      ;;
+    --bucket)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      opt_bucket="$2"
+      shift 2
+      ;;
+    --prefix)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      opt_prefix="$2"
+      shift 2
+      ;;
+    --region)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      opt_region="$2"
+      shift 2
+      ;;
+    --access-key)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      opt_access_key="$2"
+      shift 2
+      ;;
+    --secret-key)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      opt_secret_key="$2"
+      shift 2
+      ;;
+    --url-style)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: $1 requires a value." >&2
+        exit 1
+      fi
+      opt_url_style="$2"
       shift 2
       ;;
     -h|--help)
@@ -109,50 +177,53 @@ validate_sql_identifier "${test_db}" "--db"
 validate_backup_name "${backup_name}"
 validate_positive_int "${scale_by}" "--scale-by"
 
-initial_count="$(get_node_count "${PROJECT_ROOT}")"
-validate_positive_int "${initial_count}" "initial node count"
-scaled_count=$((initial_count + scale_by))
+resolve_s3_config \
+  "${opt_endpoint}" \
+  "${opt_bucket}" \
+  "${opt_prefix}" \
+  "${opt_region}" \
+  "${opt_access_key}" \
+  "${opt_secret_key}" \
+  "${opt_url_style}"
 
-cleanup_on_exit() {
-  local exit_code=$?
-  local current_count
-  current_count="$(get_node_count "${PROJECT_ROOT}")"
+base_tmp="${TMPDIR:-/tmp}"
+base_tmp="${base_tmp%/}"
+vars_file="$(mktemp "${base_tmp}/ch-vars.XXXXXX")"
+trap 'rm -f "${vars_file:-}"' EXIT
 
-  if [[ "${current_count}" =~ ^[0-9]+$ ]] && ((current_count > initial_count)); then
-    log_info "Restoring cluster size from ${current_count} back to ${initial_count} node(s)..."
-    "${PROJECT_ROOT}/scripts/scale-down.sh" --to "${initial_count}" --purge-volumes || true
-  fi
+json_args=(
+  --output "${vars_file}"
+  --var "test_db=${test_db}"
+  --var "backup_name=${backup_name}"
+  --int-var "scale_by=${scale_by}"
+  --bool-var "test_keep=${keep_schema}"
+)
 
-  if [[ "${keep_schema}" == "false" ]]; then
-    "${PROJECT_ROOT}/scripts/subs/test/cleanup_test_schema.sh" "${test_db}" || true
-  else
-    log_info "Keeping test database '${test_db}' (--keep specified)."
-  fi
+if [[ -n "${opt_endpoint}" ]]; then
+  json_args+=(--var "cli_s3_endpoint=${opt_endpoint}")
+fi
+if [[ -n "${opt_bucket}" ]]; then
+  json_args+=(--var "cli_s3_bucket=${opt_bucket}")
+fi
+if [[ -n "${opt_prefix}" ]]; then
+  json_args+=(--var "cli_s3_prefix=${opt_prefix}")
+fi
+if [[ -n "${opt_region}" ]]; then
+  json_args+=(--var "cli_s3_region=${opt_region}")
+fi
+if [[ -n "${opt_access_key}" ]]; then
+  json_args+=(--var "cli_s3_access_key=${opt_access_key}")
+fi
+if [[ -n "${opt_secret_key}" ]]; then
+  json_args+=(--var "cli_s3_secret_key=${opt_secret_key}")
+fi
+if [[ -n "${opt_url_style}" ]]; then
+  json_args+=(--var "cli_s3_url_style=${opt_url_style}")
+fi
 
-  exit "${exit_code}"
-}
+for kv in ${CAPTURED_ENV_OVERRIDES[@]+"${CAPTURED_ENV_OVERRIDES[@]}"}; do
+  json_args+=(--env-override "${kv}")
+done
 
-trap cleanup_on_exit EXIT
-
-log_info "=== Starting E2E cluster test (CRUD -> scale-up -> scale-down -> backup -> list -> restore) ==="
-log_info "Cluster: ${CLUSTER_NAME} | Initial nodes: ${initial_count} | Scale target: ${scaled_count} | DB: ${test_db} | Backup: ${backup_name}"
-
-log_info "Step 1/6: CRUD + replication test..."
-"${PROJECT_ROOT}/scripts/test.sh" --keep --db "${test_db}"
-
-log_info "Step 2/6: Scale up (${initial_count} -> ${scaled_count})..."
-"${PROJECT_ROOT}/scripts/subs/test/test_scale_up.sh" "${initial_count}" "${scale_by}" "${test_db}" "${TEST_TABLE}"
-
-log_info "Step 3/6: Scale down (${scaled_count} -> ${initial_count})..."
-"${PROJECT_ROOT}/scripts/subs/test/test_scale_down.sh" "${scaled_count}" "${initial_count}" "${test_db}" "${TEST_TABLE}"
-
-log_info "Step 4/6: Save backup '${backup_name}'..."
-"${PROJECT_ROOT}/scripts/subs/test/test_backup_save.sh" "${backup_name}" "${test_db}" ${s3_args[@]+"${s3_args[@]}"}
-
-log_info "Step 5/6: List backups and verify '${backup_name}'..."
-"${PROJECT_ROOT}/scripts/subs/test/test_backup_list.sh" "${backup_name}" ${s3_args[@]+"${s3_args[@]}"}
-
-log_info "Step 6/6: Drop database and restore from '${backup_name}'..."
-"${PROJECT_ROOT}/scripts/subs/test/test_backup_restore.sh" "${initial_count}" "${backup_name}" "${test_db}" "${TEST_TABLE}" ${s3_args[@]+"${s3_args[@]}"}
-
-log_info "=== All 6 E2E stages passed (CRUD -> scale-up -> scale-down -> backup -> list -> restore). ==="
+python3 -B "${PROJECT_ROOT}/scripts/shared/write_vars_json.py" "${json_args[@]}"
+run_playbook "${PROJECT_ROOT}" "ansible/playbooks/test_e2e.yml" -e "@${vars_file}"
